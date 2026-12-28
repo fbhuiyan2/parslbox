@@ -95,30 +95,49 @@ def remote_get_db(db_path: str, max_bytes: int) -> dict:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def remote_put_db(db_path: str, data_b64: str) -> dict:
-    """Replace the remote database with the one sent from the laptop."""
+def remote_put_db(db_path: str, data_b64: str, metadata: dict) -> dict:
+    """Replace the HPC database and publish its destination marker."""
     import base64
     import gzip
     import os
+    import sqlite3
+    import tempfile
+    import zlib
+    from contextlib import closing
+    from pathlib import Path
+    import yaml
+
+    db = Path(db_path)
+    marker = db.parent / ".pbxremote.yaml"
+    if marker.is_dir():
+        raise ValueError(f"Cannot write destination marker: {marker} is a directory.")
+    expected = Path(metadata["remote_root"]) / "job_database_pbx-local.db"
+    if not expected.is_absolute() or db.name != expected.name or db.resolve() != expected.resolve():
+        raise ValueError(f"Destination DB {db} does not match {expected}.")
     blob = gzip.decompress(base64.b64decode(data_b64))
-    parent = os.path.dirname(db_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    incoming = db_path + ".incoming"
-    with open(incoming, "wb") as fh:
-        fh.write(blob)
-    # The sidecars belong to the database being replaced. Left in place,
-    # SQLite would replay a stale write-ahead log over the new file.
-    for suffix in ("-wal", "-shm"):
-        stale = db_path + suffix
-        if os.path.exists(stale):
-            os.remove(stale)
-    os.replace(incoming, db_path)
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".pbx-incoming-", dir=db.parent) as tmp:
+        incoming = Path(tmp) / db.name
+        incoming.write_bytes(blob)
+        expected_id = zlib.crc32(metadata["created"].encode()) & 0x7FFFFFFF
+        with closing(sqlite3.connect(incoming.as_uri() + "?mode=ro", uri=True)) as con:
+            if con.execute("PRAGMA user_version").fetchone()[0] != expected_id:
+                raise ValueError("Incoming DB does not match the destination marker's project identity.")
+        marker_incoming = Path(tmp) / marker.name
+        marker_incoming.write_text(yaml.safe_dump(metadata, sort_keys=False), encoding="utf-8")
+        # Publish the marker first. If the DB replacement fails, validation
+        # refuses a missing or mismatched DB instead of treating it as unmarked.
+        os.replace(marker_incoming, marker)
+        # The sidecars belong to the database being replaced. A stale WAL must
+        # not be replayed over the new snapshot.
+        for suffix in ("-wal", "-shm"):
+            db.with_name(db.name + suffix).unlink(missing_ok=True)
+        os.replace(incoming, db)
     return {"bytes": len(blob), "path": db_path}
 
 
 def remote_submit(payload: dict) -> dict:
-    """Run submit_job() on the remote machine and hand back its result dict."""
+    """Call the endpoint's scheduler directly without another Globus handoff."""
     import os
     from pathlib import Path
     os.environ["PBX_DB_PATH"] = payload["db_path"]
@@ -136,8 +155,8 @@ def remote_submit(payload: dict) -> dict:
         kwargs["run_dir"] = Path(payload["rundir"])
 
     try:
-        from parslbox.commands.helpers.submit_helpers import submit_job
-        return {"ok": True, "result": submit_job(**kwargs)}
+        from parslbox.commands.helpers.submit_helpers import submit_job_here
+        return {"ok": True, "result": submit_job_here(**kwargs)}
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
@@ -167,8 +186,7 @@ def _sdk():
         raise ComputeError(
             "Globus Compute needs the 'remote' extra, which is not installed.\n"
             "    poetry install --extras remote\n"
-            "Every 'pbx local' command reaches the remote machine through a "
-            "Compute endpoint, so none of them work without it."
+            "Remote submissions and database sync use a Compute endpoint."
         )
     return globus_compute_sdk
 
@@ -187,7 +205,7 @@ class ComputeClient:
             raise ComputeError(
                 "No Globus Compute endpoint is configured for this project. "
                 "Add compute_endpoint to .pbxlocal.yaml, or re-run "
-                "'pbx local init' in a fresh directory."
+                "'pbx remote init' in a fresh directory."
             )
         self.endpoint_id = str(endpoint_id)
         self.timeout = timeout

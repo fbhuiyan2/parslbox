@@ -1,134 +1,87 @@
-# Custom Applications for ParslBox
+# Custom applications
 
-This directory contains custom application implementations that can be loaded via the `custom_apps` section in `config.yaml`.
+Register custom classes in `config.yaml` under `custom_apps`, then configure each app and system in a separate top-level block. See [`docs/apps.md`](../../../docs/apps.md#custom-apps) for the complete interface.
 
-## Available Custom Apps
+## `lammps-kk-restart`
 
-### lammps-kk-restart (LammpsKkRestart)
+`LammpsKkRestart` extends `lammps-kk` with checkpoint-based restart handling for `Restart` jobs, including jobs in a `--respawn` chain.
 
-Extends `lammps-kk` with chain-restart support for use with `pbx qsub --respawn N` / `pbx sbatch --respawn N` (or any time a job is set to `Restart` status).
+Each job directory needs:
 
-**Per job dir, the user provides:**
-- `in.lammps` — link 0 input.
-- `in.restart_template.lammps` — restart template containing:
-  - `variable sim_total_steps equal <int>`
-  - `variable link equal <<PBX_LINK>>`
-  - `variable remaining_steps_2_run equal <<PBX_REMAINING_STEPS>>`
-  - `variable restart_file string <<PBX_RESTART_FILE>>`
-  - the usual `read_restart ${restart_file}`, dumps named like `dump_link-${link}.lammpsdump`, and `run ${remaining_steps_2_run}`.
+- `in.lammps` for the initial link.
+- `in.restart_template.lammps` with `variable sim_total_steps equal <int>`, `variable link equal <<PBX_LINK>>`, `variable remaining_steps_2_run equal <<PBX_REMAINING_STEPS>>`, and `variable restart_file string <<PBX_RESTART_FILE>>`.
+- The usual `read_restart ${restart_file}`, `dump_link-${link}.lammpsdump`, and `run ${remaining_steps_2_run}` commands using those variables.
 
-**Behavior:**
-- `restart()` (per link): renames `log.lammps` → `log_link-<N-1>.lammps`, picks the highest-step `restart.<step>` checkpoint, computes `remaining = sim_total_steps - latest_step` (clamped to 0), substitutes the three placeholders into the template, writes `in.restart_link-<N>.lammps`, and patches the job's `in_file`.
-- `postprocess()` (final Done): appends `dump_link-*.lammpsdump` (numeric order) onto `dump.lammpsdump`. No files are deleted.
-- `RUN_HOOKS_ON_COMPUTE = True` — dump merging runs on the assigned compute node.
+At each restart, the app renames `log.lammps` to `log_link-<N-1>.lammps`, selects the highest-step `restart.<step>` file, and clamps the remaining step count at zero. It substitutes the three placeholders, writes `in.restart_link-<N>.lammps`, and patches `in_file`. A missing template, checkpoint, or `sim_total_steps` declaration fails the restart.
 
-**config.yaml:**
+After a successful final job, `postprocess()` appends `dump_link-*.lammpsdump` files to `dump.lammpsdump` in numeric order. It does not delete the source files. `RUN_HOOKS_ON_COMPUTE = True` runs preprocess and postprocess hooks on the assigned compute node. It does not move `restart()` off the orchestrator.
+
 ```yaml
 custom_apps:
   lammps-kk-restart:
-    module: "parslbox/apps/custom_apps/lammps_kk_restart.py"
+    module: "/path/to/parslbox/parslbox/apps/custom_apps/lammps_kk_restart.py"
     class: "LammpsKkRestart"
 
 lammps-kk-restart:
   <system_name>:
     executable_path: "/path/to/lmp"
     environment_setup: |
+      module purge
+      module reset
       module load lammps/kokkos
 ```
 
-### lammps-cpu (LammpsBasicApp)
+The app declares a 3600-second remaining-walltime floor. Current dispatch code applies that floor to both `Ready` and `Restart` jobs before calling `restart()`. A job below the floor stays in its current state for a later run.
 
-A CPU-only LAMMPS application without Kokkos acceleration. Useful for:
-- CPU-only systems where Kokkos is not installed
-- Systems where standard LAMMPS (without Kokkos) is preferred
-- Testing and development on systems without GPU support
+## `lammps-cpu`
 
-**Features:**
-- Simple MPI-based execution without Kokkos flags
-- Same success checking as lammps-kk (looks for "Total wall time:" in log.lammps)
-- Ignores ungraceful exits if simulation completed successfully
-- Minimal overhead for CPU-only workloads
-
-**Usage in config.yaml:**
+`LammpsBasicApp` runs standard CPU LAMMPS without Kokkos flags. It is useful on CPU-only systems or when Kokkos is unavailable. Its command ends in `-in <input>`, and its success check requires `Total wall time:` in `log.lammps`. Execution errors are ignored when that marker is present.
 
 ```yaml
-# Step 1: Register the custom app (tells ParslBox where to find the code)
 custom_apps:
   lammps-cpu:
-    module: "parslbox/apps/custom_apps/lammps_cpu.py"
+    module: "/path/to/parslbox/parslbox/apps/custom_apps/lammps_cpu.py"
     class: "LammpsBasicApp"
 
-# Step 2: Configure the app for your system(s) (like built-in apps)
 lammps-cpu:
-  lcrc-improv:  # Your system name
-    executable_path: "lmp"
+  lcrc-improv:
+    executable_path: "/path/to/lmp"
     environment_setup: |
+      module purge
+      module reset
       module load lammps
       export OMP_NUM_THREADS=1
       export OMP_PROC_BIND=spread
       export OMP_PLACES=cores
-  
-  # You can configure for multiple systems
-  polaris:
-    executable_path: "/path/to/lmp"
-    environment_setup: |
-      module load lammps/kokkos
 ```
 
-**Example: adding a job** (jobs are added via `pbx add`, not via YAML):
+Add a job through the CLI, not through YAML:
 
 ```bash
-pbx add /path/to/job_dir --app lammps-cpu -i in.lammps -n 2 --ranks-per-node 64
+pbx add /path/to/job_dir --app lammps-cpu --config lcrc-improv \
+  --input in.lammps --nnodes 2 --ranks-per-node 64
 ```
 
-## Creating Your Own Custom Apps
+## Write another custom app
 
-To create a new custom app:
+Create a Python class that inherits `AppBase` and defines `INPUT_REQUIRED`, `DFLT_INPUT`, and `get_command_template(**kwargs)`. Optional overrides include `get_default_ranks_per_node()`, `get_additional_setup()`, `preprocess()`, `check_success()`, `postprocess()`, `restart(job_dict)`, `min_remaining_walltime(job_dict)`, and `RUN_HOOKS_ON_COMPUTE`.
 
-1. **Create a Python file** in this directory (e.g., `my_app.py`)
+A restart patch may change only `in_file`, `env_file`, and `tag`. Unknown non-resource keys are logged and dropped. Resource fields such as `ngpus`, `num_nodes`, `node_occupancy`, `ranks_per_node`, and `mpi_opts` are forbidden because resources are assigned before `restart()` runs. Returning `None` or `{}` re-runs the job unchanged. The base implementation raises `NotImplementedError`, which marks the job `Failed`.
 
-2. **Inherit from AppBase** and implement required methods:
-   ```python
-   from parslbox.apps.appbase import AppBase
-   
-   class MyApp(AppBase):
-       INPUT_REQUIRED = True  # or False
-       DFLT_INPUT = "input.txt"  # default input filename
+Registration and per-system configuration are separate:
 
-       def get_command_template(self, **kwargs) -> str:
-           # Return the command to execute your app
-           pass
-   ```
+```yaml
+custom_apps:
+  my-app:
+    module: "/path/to/my_app.py"
+    class: "MyApp"
 
-3. **Add to config.yaml** in two sections — registration (`custom_apps:`) and per-system config (top-level, keyed by app name):
-   ```yaml
-   # Step 1: Register the custom app (only `module` and `class` are read here)
-   custom_apps:
-     my-app:
-       module: "parslbox/apps/custom_apps/my_app.py"
-       class: "MyApp"
+my-app:
+  <system_name>:
+    executable_path: "/path/to/executable"
+    environment_setup: |
+      module purge
+      module reset
+```
 
-   # Step 2: Per-system config at the top level, keyed by app name
-   my-app:
-     <system_name>:
-       executable_path: "/path/to/executable"
-       environment_setup: |
-         # Setup commands
-   ```
-
-4. **Optional: Override additional methods** for custom behavior:
-   - `get_additional_setup()` - Add environment variables, thread settings, etc.
-   - `preprocess()` - Run before job execution
-   - `check_success()` - Custom success checking logic
-   - `postprocess()` - Run after job completion
-   - `restart(job_dict)` - Handle Restart-status jobs. Called lazily per-job inside `create_parsl_future` after resources are assigned. May return a dict patching `in_file`, `env_file`, or `tag` (other non-resource keys are warned + dropped; returning resource fields like `ngpus`/`num_nodes` is a contract violation → job marked Failed). See `pbx-run-details.md` for the full three-scene contract.
-   - `min_remaining_walltime(job_dict) -> int` - Minimum remaining batch walltime (seconds) required to dispatch a fresh job. Default 0 (no gate); restart-continuations exempt. See `lammps_kk_restart.py` for an example.
-
-See `lammps_cpu.py` for a complete example implementation.
-
-## Notes
-
-- Custom apps are loaded at runtime from the config file
-- Custom app names cannot conflict with built-in apps (lammps-kk, vasp, python, julia, orca)
-- The module path can be absolute, relative to config directory, or use `~` for home directory
-- All custom apps must properly implement the AppBase interface
+Module paths may be absolute, use `~`, be relative to the config directory, or name an installed Python module. Built-in names take precedence, so custom apps cannot override any of the eight built-in identifiers. Custom classes must inherit `AppBase` and implement its required interface. See `lammps_cpu.py` and `lammps_kk_restart.py` for complete examples.

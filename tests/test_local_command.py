@@ -1,13 +1,16 @@
-"""CLI for `pbx local`, plus the path translation `pbx add` inherits."""
+"""CLI for `pbx remote`, plus the path translation `pbx add` inherits."""
 
 import os
+from pathlib import Path
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from parslbox.commands.local import app as local_app
 from parslbox.database import database
-from parslbox.local.project import LOCAL_DB_NAME, PROJECT_FILE, init_project
+from parslbox.local.project import LOCAL_DB_NAME, PROJECT_FILE, REMOTE_PROJECT_FILE, init_project
+from parslbox.main import app as pbx_app
 
 REMOTE = "/lus/flare/projects/CSTEELML/fbhuiyan/proj1"
 WIDE = {"COLUMNS": "400"}
@@ -224,7 +227,7 @@ def test_dir_report_truncates_long_lists(capsys):
 
 # ----------------------------------------------------- push flags reach sync
 #
-# Nothing asserted that the flags on `pbx local push` actually arrive at
+# Nothing asserted that the flags on `pbx remote push` actually arrive at
 # sync.push. Every one of them changes what happens on the network, and three
 # of them (--sync-level, --no-wait, --force) have no visible effect in the
 # output, so a dropped flag would go unnoticed.
@@ -341,4 +344,218 @@ def test_qsub_renders_the_refusal_as_an_error(tmp_path, monkeypatch):
     assert result.exit_code == 1
     assert "Unexpected error" not in result.output
     assert "has changed since the last sync" in result.output
-    assert "pbx local pull" in result.output
+    assert "pbx remote pull" in result.output
+
+
+@pytest.fixture
+def top_cli(tmp_path, monkeypatch):
+    from parslbox.utils import path_utils
+
+    source = tmp_path / "source"
+    source.mkdir()
+    project = init_project(source, remote_root=str(tmp_path / "hpc"),
+                           compute_endpoint="mock-endpoint")["project"]
+    config = tmp_path / "config.yaml"
+    config.write_text("{}\n")
+    monkeypatch.setattr(path_utils, "PBX_CONFIG_FILE", config)
+
+    def select(db):
+        monkeypatch.setenv("PBX_DB_PATH", str(db))
+        monkeypatch.setattr(path_utils, "DB_FILE", db)
+        monkeypatch.chdir(db.parent)
+
+    select(project.db_path)
+    return project, select
+
+
+def _submit_args(command):
+    system = "aurora-gpu" if command == "qsub" else "perlmutter-cpu"
+    return [command, "-c", system, "-N", "test", "-q", "debug", "--select", "1", "-T", "30"]
+
+
+def _set_marker(path, values):
+    path.write_text(yaml.safe_dump(values))
+
+
+def test_remote_is_the_only_cli_command_name():
+    help_result = runner.invoke(pbx_app, ["--help"], env=WIDE)
+    assert help_result.exit_code == 0
+    assert "remote" in help_result.output
+    result = runner.invoke(pbx_app, ["local", "--help"], env=WIDE)
+    assert result.exit_code == 2
+    assert "No such command" in result.output
+
+
+@pytest.mark.parametrize("scheduler", ["qsub", "sbatch"])
+def test_old_submission_flag_is_rejected(top_cli, scheduler):
+    result = runner.invoke(pbx_app, _submit_args(scheduler) + ["--no-local"], env=WIDE)
+    assert result.exit_code == 2
+    assert "No such option" in result.output
+
+
+@pytest.mark.parametrize("args", [["remote", sub] for sub in ("init", "status", "push", "pull")]
+                         + [_submit_args(scheduler) for scheduler in ("qsub", "sbatch")])
+def test_wrong_authoring_root_stops_every_command_before_side_effects(top_cli, monkeypatch, args):
+    from parslbox.local.compute import ComputeClient
+    from parslbox.commands.helpers import submit_helpers
+
+    project, _ = top_cli
+    expected = project.local_root.parent / "expected"
+    original = yaml.safe_load(project.yaml_path.read_text())
+    original["local_root"] = str(expected)
+    _set_marker(project.yaml_path, original)
+
+    def unexpected(*a, **kw):
+        pytest.fail("must not initialize a database, contact Globus, or submit")
+
+    monkeypatch.setattr(database, "initialize_database", unexpected)
+    monkeypatch.setattr(ComputeClient, "run", unexpected)
+    monkeypatch.setattr(submit_helpers, "submit_job_here", unexpected)
+    result = runner.invoke(pbx_app, args, env=WIDE)
+    assert result.exit_code == 1, result.output
+    assert f"Expected DB: {expected / LOCAL_DB_NAME}" in result.output
+    assert f"Selected DB: {project.db_path}" in result.output
+    assert yaml.safe_load(project.yaml_path.read_text()) == original
+
+
+@pytest.mark.parametrize("args", [["remote", sub] for sub in ("init", "status", "push", "pull")])
+def test_remote_project_commands_refuse_hpc_copy_and_warn_about_stray_marker(top_cli, monkeypatch, args):
+    from parslbox.local import compute, sync
+
+    project, select = top_cli
+    monkeypatch.setattr(compute.ComputeClient, "run", lambda self, fn, *a, **kw: fn(*a))
+    sync.push(db_path=project.db_path)
+    target = Path(project.remote_db_path)
+    stray = target.parent / PROJECT_FILE
+    stray.write_text("not even valid YAML [")
+    select(target)
+
+    def unexpected(*a, **kw):
+        pytest.fail("HPC project commands must not contact Globus or initialize a database")
+
+    monkeypatch.setattr(compute.ComputeClient, "run", unexpected)
+    monkeypatch.setattr(database, "initialize_database", unexpected)
+    result = runner.invoke(pbx_app, args, env=WIDE)
+    assert result.exit_code == 1, result.output
+    assert "HPC copy" in result.output and "Move or delete" in result.output
+    assert str(stray) in result.output
+    assert stray.exists()
+
+
+@pytest.mark.parametrize("scheduler", ["qsub", "sbatch"])
+@pytest.mark.parametrize("is_destination", [False, True])
+def test_submission_uses_selected_hpc_database_without_globus(top_cli, monkeypatch, scheduler, is_destination):
+    from parslbox.local import compute, sync
+    from parslbox.commands.helpers import submit_helpers
+    from parslbox.utils import path_utils
+    from types import SimpleNamespace
+
+    project, select = top_cli
+    database.add_job(db_path=project.db_path, path=f"{project.remote_root}/job", app="python",
+                     num_nodes=1, ngpus=0, node_occupancy=1.0, tag=None, status="Ready")
+    monkeypatch.setattr(compute.ComputeClient, "run", lambda self, fn, *a, **kw: fn(*a))
+    sync.push(db_path=project.db_path)
+    target = Path(project.remote_db_path)
+    if is_destination:
+        (target.parent / PROJECT_FILE).write_text("bad YAML [")
+    else:
+        # This models HPC copies pushed before the destination marker existed.
+        (target.parent / REMOTE_PROJECT_FILE).unlink()
+    select(target)
+
+    def unexpected(*a, **kw):
+        pytest.fail("an HPC submission must not contact Globus")
+
+    monkeypatch.setattr(compute.ComputeClient, "run", unexpected)
+    system = _submit_args(scheduler)[2]
+    family = "pbs" if scheduler == "qsub" else "slurm"
+    path_utils.PBX_CONFIG_FILE.write_text(yaml.safe_dump({
+        "schedulers": {family: {"template": "#!/bin/bash\n{pbx_env_vars}\nexec pbx run --config {config} {run_options}\n"}},
+        system: {},
+    }))
+    submitted = []
+
+    def fake_scheduler(cmd, cwd, **kwargs):
+        submitted.append((cmd, (cwd / "submit.sh").read_text()))
+        return SimpleNamespace(stdout="12345\n")
+
+    monkeypatch.setattr(submit_helpers.subprocess, "run", fake_scheduler)
+    result = runner.invoke(pbx_app, _submit_args(scheduler) + ["--rundir", str(target.parent / "run")], env=WIDE)
+    assert result.exit_code == 0, result.output
+    [(cmd, script)] = submitted
+    assert cmd == [scheduler, "submit.sh"]
+    assert f'export PBX_DB_PATH="{target}"' in script
+    if is_destination:
+        assert f"{target.parent / PROJECT_FILE}" in result.output
+        assert "Move or delete" in result.output
+        assert (target.parent / PROJECT_FILE).exists()
+    else:
+        assert "Move or delete" not in result.output
+
+
+@pytest.mark.parametrize("scheduler", ["qsub", "sbatch"])
+def test_authoring_cli_pushes_submits_and_pulls(top_cli, monkeypatch, scheduler):
+    from parslbox.commands.helpers import submit_helpers
+    from parslbox.local import compute
+
+    project, _ = top_cli
+    database.add_job(db_path=project.db_path, path=f"{project.remote_root}/job", app="python",
+                     num_nodes=1, ngpus=0, node_occupancy=1.0, tag=None, status="Ready")
+    monkeypatch.setenv("PBX_CONFIG_PATH", "")
+    calls = []
+
+    def endpoint(self, fn, *args, **kwargs):
+        calls.append(fn.__name__)
+        return fn(*args)
+
+    def submit_here(**kwargs):
+        assert kwargs["db_path"] == Path(project.remote_db_path)
+        assert kwargs["submit_command"] == scheduler
+        assert (Path(project.remote_root) / REMOTE_PROJECT_FILE).is_file()
+        return {"success": True, "job_id": "12345", "rundir": str(kwargs["run_dir"])}
+
+    monkeypatch.setattr(compute.ComputeClient, "run", endpoint)
+    monkeypatch.setattr(submit_helpers, "submit_job_here", submit_here)
+    result = runner.invoke(pbx_app, _submit_args(scheduler), env=WIDE)
+    assert result.exit_code == 0, result.output
+    assert calls.count("remote_submit") == 1
+    assert calls.index("remote_put_db") < calls.index("remote_submit") < calls.index("remote_get_db")
+    assert "pbx remote pull" in result.output
+
+
+@pytest.mark.parametrize("bad_marker", ["parse", "location", "identity", "missing-db"])
+@pytest.mark.parametrize("args", [["remote", "status"], _submit_args("qsub"), _submit_args("sbatch")])
+def test_bad_destination_marker_does_not_fall_back(top_cli, monkeypatch, bad_marker, args):
+    from parslbox.local import compute, sync
+    from parslbox.commands.helpers import submit_helpers
+
+    project, select = top_cli
+    monkeypatch.setattr(compute.ComputeClient, "run", lambda self, fn, *a, **kw: fn(*a))
+    sync.push(db_path=project.db_path)
+    target = Path(project.remote_db_path)
+    marker = target.parent / REMOTE_PROJECT_FILE
+    metadata = yaml.safe_load(marker.read_text())
+    (target.parent / PROJECT_FILE).write_bytes(project.yaml_path.read_bytes())
+    if bad_marker == "parse":
+        marker.write_text("bad YAML [")
+    elif bad_marker == "location":
+        metadata["remote_root"] = str(target.parent / "elsewhere")
+        _set_marker(marker, metadata)
+    elif bad_marker == "identity":
+        metadata["created"] = "wrong-project"
+        _set_marker(marker, metadata)
+    else:
+        target.unlink()
+    select(target)
+
+    def unexpected(*a, **kw):
+        pytest.fail("invalid markers must not contact Globus, initialize a database, or submit")
+
+    monkeypatch.setattr(compute.ComputeClient, "run", unexpected)
+    monkeypatch.setattr(database, "initialize_database", unexpected)
+    monkeypatch.setattr(submit_helpers, "submit_job_here", unexpected)
+    result = runner.invoke(pbx_app, args, env=WIDE)
+    assert result.exit_code == 1, result.output
+    assert str(marker) in result.output
+    if bad_marker == "missing-db":
+        assert not target.exists()

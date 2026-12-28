@@ -9,56 +9,52 @@
 ▒▒▒▒▒         ▒▒▒▒▒▒▒▒ ▒▒▒▒▒     ▒▒▒▒▒▒  ▒▒▒▒▒ ▒▒▒▒▒▒▒▒▒▒▒   ▒▒▒▒▒▒  ▒▒▒▒▒ ▒▒▒▒▒
 ```
 
-Your autopilot for HPC job orchestration. ParslBox manages multi-application workflows (LAMMPS, VASP, ORCA, Python, Julia, custom apps) across PBS and SLURM clusters with resource-aware scheduling, dependency tracking, and fault tolerance.
+- **SC26 workshop paper:** [Read the published paper in the IEEE Computer Society proceedings](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100b051/2lkuEJhkUuc).
+- **SC26 research poster:** [View the poster in the official conference program](https://sc26.conference-program.com/presentation/?id=rpost190&sess=sess313).
 
-ParslBox provides a CLI (`pbx`), a Python API, and an MCP server for AI-agent integration.
+ParslBox manages multi-application workflows on PBS and SLURM clusters. It registers job directories in SQLite, packs them onto an allocation, tracks dependencies and status, and provides a CLI (`pbx`), a Python API, and an MCP server.
 
-Check out a quick [demo!](https://www.youtube.com/watch?v=DOu2VRQMVRU)
+Built-in apps include LAMMPS, VASP, ORCA, GROMACS, Quantum ESPRESSO, Python, and Julia. Custom apps can be registered in `config.yaml`.
+
+Watch the [quick demo](https://www.youtube.com/watch?v=DOu2VRQMVRU).
 
 ## Using an AI agent?
 
-Ask it to setup ParslBox for you: 
+Ask it to set up ParslBox:
 
 > Clone https://github.com/fbhuiyan2/parslbox.git and set it up for me.
 
-The agent reads [`AGENTS.md`](AGENTS.md). To install and configure parslbox from scratch, it will follow [`skills/pbx-setup/SKILL.md`](skills/pbx-setup/SKILL.md) — a playbook it can read straight from the repo.
+The agent reads [`AGENTS.md`](AGENTS.md), then follows [`skills/pbx-setup/SKILL.md`](skills/pbx-setup/SKILL.md). The skills can be read directly from the clone. They do not need to be installed first.
 
 ## Highlights
 
-- **Job database:** Persistent SQLite tracking for job paths, resource requirements, dependencies, and status across sessions. Multiple isolated databases via `PBX_DB_PATH`
-- **Job lifecycle:** add, update, filter, run with dependency support (parent IDs, parent tags)
-- **Built-in apps:** LAMMPS, VASP, ORCA, Python, Julia — plus pluggable custom apps
-- **Resource-aware execution:**
-  - Pack multiple sub-node jobs onto shared nodes (GPU or CPU)
-  - Run multi-node MPI jobs with exclusive node allocation
-  - CPU-GPU affinity-aware placement
-  - MPI backends: MPICH, OpenMPI, srun
-- **Scheduler support:** PBS (`pbx qsub`) and SLURM (`pbx sbatch`) with configurable `--sched-opts`
-- **Pre-configured HPC systems:** Polaris, Aurora (GPU & Tile modes), Sophia, Crux, LCRC Swing, LCRC Improv, Pinnacles-CenvalArc, Perlmutter (GPU & CPU), plus per-node launcher variants (`aurora-tile`'s `MpiExecLauncher`, `perlmutter-gpu-srun`'s `SrunLauncher`) for large-scale (>10k worker) runs
-- **Dynamic job discovery:** `--dynamic` (default) re-queries the DB for runnable jobs on every dispatch pass. New jobs matching the same `--apps`/`--tags` filters, and jobs the user flips back to `Ready`/`Restart` from another terminal (via `pbx update --status … <ids>`), are picked up automatically — jobs re-dispatched via `Restart` go through the app's `restart()` hook just like any other `Restart` job. Because each run atomically claims only what it dispatches, multiple `pbx run` allocations can safely share one DB in dynamic mode. Use `--static` for collect-once behavior (claim the runnable set once up front; no re-query)
-- **Self-respawn chain:** `pbx qsub --respawn N` produces a self-perpetuating submission chain that auto-resubmits at every walltime boundary. Running jobs preempted at walltime are marked `Restart`; the next link calls each app's `restart()` hook lazily as each `Restart` job is dispatched, so apps can decide how to resume. See [`docs/pbx-run-details.md`](docs/pbx-run-details.md)
-- **Fault tolerance:** Node health tracking, quarantine, and auto-recovery
-- **Script-driven status reporting:** Python/Julia scripts report success/failure via `report_status()` utility
-- **Local-to-remote execution:** `pbx local` lets you author jobs on a laptop and run them on an HPC machine over Globus. The project's database stores remote paths from the first row, so nothing is rewritten at handover; `pbx qsub` pushes, submits on a Globus Compute endpoint, and pulls back. See [`docs/remote-workflow.md`](docs/remote-workflow.md)
-- **Python API and MCP server** for programmatic and AI-agent integration
-- **Rich CLI output** with tables and colors
+- **Persistent job database:** SQLite stores paths, resources, dependencies, tags, and status across sessions. `PBX_DB_PATH` selects an isolated database.
+- **Job lifecycle:** add, update, filter, remove, and run jobs with explicit parent IDs or the current registration-time `parent_tag` lookup.
+- **Resource-aware execution:** pack sub-node CPU/GPU jobs, allocate exclusive nodes for multi-node MPI jobs, and assign per-rank CPU/GPU resources.
+- **Scheduler support:** `pbx qsub` for PBS and `pbx sbatch` for SLURM, with `--sched-opts` for additional directives.
+- **Dynamic discovery:** `--dynamic` is the default. Each dispatch pass re-queries for matching `Ready`/`Restart` jobs, so jobs added or re-queued during a run can be picked up. Atomic claims let multiple dynamic runs share one database. `--static` claims the initial runnable set once.
+- **Self-respawn chains:** `--respawn N` enables walltime chain handling. A positive counter marks running jobs `Restart` and submits another link only when the resubmission gate passes. Zero marks running jobs `Failed` and permits no further link. Each app's `restart()` hook runs when a `Restart` job reaches dispatch. See [`docs/pbx-run-details.md`](docs/pbx-run-details.md).
+- **Script-driven status:** Python and Julia jobs report `Done` or `Failed` through `PBX_JOB_STATUS_REPORT`; Python scripts can use `report_status()`.
+- **Remote projects:** `pbx remote` authors jobs on one machine and submits them on an HPC machine over Globus Compute. The database stores remote paths from the first row. See [`docs/remote-workflow.md`](docs/remote-workflow.md).
+- **Python and agent interfaces:** the Python API and MCP tools call the same shared helpers as the CLI.
 
 ## Installation
 
 Requirements:
-- Python >= 3.11, < 3.14
-- Parsl >= 2025.9.8
 
-Clone the repo first:
+- Python >= 3.11, < 3.14
+- Parsl >= 2025.9.8, < 2027.0.0
+
+Clone the repository:
 
 ```bash
 git clone https://github.com/fbhuiyan2/parslbox.git
 cd parslbox
 ```
 
-Then pick a Python environment manager below. Poetry (recommended) installs into the active environment and uses the committed `poetry.lock` for reproducible dependency resolution. pip is offered as an alternative.
+The examples use Poetry and the committed `poetry.lock`. pip alternatives are included below.
 
-> **Deactivate conda first if it is active.** With a conda environment active (including `base`), Poetry ignores the virtualenv you created and installs into its own under `~/.cache/pypoetry/virtualenvs/` — `pbx` then never lands on your `PATH`. Run `conda deactivate` until `$CONDA_PREFIX` is empty, or use the conda instructions below instead.
+> **Deactivate conda first if it is active.** With conda active, including `base`, Poetry can ignore the virtualenv you created and install into its own environment under `~/.cache/pypoetry/virtualenvs/`. Then `pbx` may not land on your `PATH`. Run `conda deactivate` until `$CONDA_PREFIX` is empty in an interactive shell, or use the conda instructions below. Agents should follow the non-interactive `env -u CONDA_PREFIX` procedure in [`skills/pbx-setup/SKILL.md`](skills/pbx-setup/SKILL.md).
 
 ### conda
 
@@ -70,7 +66,7 @@ poetry install                          # core dependencies
 # poetry install --extras "simulation"  # + ase, pymatgen
 # poetry install --extras "agentic"     # + uvicorn, mcp, pydantic
 # poetry install --extras "remote"      # + globus-compute-sdk, globus-sdk
-# poetry install --extras "simulation agentic"  # both
+# poetry install --extras "simulation agentic"
 # poetry install --all-extras
 ```
 
@@ -89,19 +85,19 @@ pip install .                         # core
 ### Python venv
 
 ```bash
-# First confirm a suitable Python is on PATH:
+# Confirm a suitable Python is on PATH:
 #   which python           # or `which python3.11`
 #   python --version       # should be >= 3.11, < 3.14
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install poetry
-poetry install                          # (same extras options as above)
+poetry install                          # same extras options as above
 ```
 
 <details><summary>Or with pip</summary>
 
 ```bash
-pip install .                         # (same extras options as above)
+pip install .                         # same extras options as above
 ```
 </details>
 
@@ -111,42 +107,47 @@ pip install .                         # (same extras options as above)
 uv venv -p 3.11.9 .uvenv
 source .uvenv/bin/activate
 uv pip install poetry
-poetry install                          # (same extras options as above)
+poetry install                          # same extras options as above
 ```
 
 <details><summary>Or with uv pip</summary>
 
 ```bash
-uv pip install .                      # (same extras options as above)
+uv pip install .                      # same extras options as above
 ```
 </details>
 
 ### Setup
 
-Run `pbx config` to interactively create a configuration file. Edit the generated config to set correct executable paths and environment setup before running jobs.
+Run `pbx config` to create a configuration file. A generated file is a scaffold. Fill in each target system's `pbx_python_env_setup` and each compiled app's `executable_path` before submitting jobs. See [`docs/config-file.md`](docs/config-file.md) and [`skills/pbx-setup/SKILL.md`](skills/pbx-setup/SKILL.md).
 
 ## Quick Start
 
 Add jobs:
+
 ```bash
-# Add a single LAMMPS job (requires system config name)
+# One LAMMPS job
 pbx add /path/to/sim --app lammps-kk --config polaris --ngpus 2 --tag run1
 
-# Add all subdirectories in current folder as VASP jobs
+# Every subdirectory in the current folder as a VASP job
 pbx add all --app vasp --config polaris --tag ManyVaspCalc
 
-# Add a Python script job with arguments and environment file
+# A Python script with arguments and an environment file
 pbx add /path/to/analysis --app python --config polaris --input plot.py \
   --args "--mode gpu --output-prefix test" --envfile env_setup.sh
 
-# Add with explicit resources and dependencies
+# Explicit resources and parent IDs
 pbx add /path/to/calc --app vasp --config polaris --nnodes 1 --nocc 0.5 \
   --parents "10 11" --tag stage2
-# or wait for all jobs with a tag to finish
+
+# Add currently Done jobs with this tag as parents
 pbx add /path/to/calc2 --app vasp --config polaris --parent-tag stage1
 ```
 
-Submit via PBS or SLURM:
+`--parent-tag` currently resolves only jobs already marked `Done` at registration. It does not wait for pending jobs with that tag or add later completions; if no matching `Done` jobs exist, pbx warns and adds no tag-derived parents. The CLI and MCP help text describes a broader contract that is not implemented. Use explicit `--parents` IDs for pending dependencies.
+
+Submit through PBS or SLURM:
+
 ```bash
 # Short flags
 pbx qsub -c sophia -N myrun -q gpu --select 2 -T 90 -A myproject -a lammps-kk -t production
@@ -156,209 +157,204 @@ pbx sbatch -c perlmutter-gpu -N myrun -q regular --select 2 -T 90 -A myproject -
 pbx qsub --config sophia --job-name myrun --queue gpu --select 2 --walltime 90 --project myproject --apps lammps-kk --tags production
 pbx sbatch --config perlmutter-gpu --job-name myrun --queue regular --select 2 --walltime 90 --project myproject --apps lammps-kk --tags production
 
-# Glob tags: use `*` to match a substring. Quote to prevent shell expansion.
+# Quote tag globs to prevent shell expansion
 pbx qsub -c sophia -N myrun -q gpu --select 2 -T 90 -A myproject -a lammps-kk -t '*nomix,prod-run'
 
-# Self-respawn chain: auto-resubmit at every walltime boundary, up to 3 times
+# Request up to 3 additional links, subject to the resubmission gate
 pbx qsub -c sophia -N sweep -q gpu --select 4 -T 4h -A myproject -a lammps-kk -t sweep \
   --respawn 3
 ```
 
-After submitting, qsub/sbatch list each app in the submission with the executable and env block it resolves to on the target system, so a missing or misnamed `config.yaml` block is visible before the allocation starts, along with the `qdel`/`scancel` line to cancel if it looks wrong.
+`--project/-A` is optional when the site does not require an account. After successful direct submission, pbx prints the resolved executable and environment block for each matched app, plus the `pbx qdel` or `pbx scancel` command for cancellation. Globus authoring submission instead advises checking app executables and environment blocks in the HPC `config.yaml`.
 
-**New to pbx?** See [Example usage](#example-usage) below — [`job_test/create_test_jobs.py`](job_test/create_test_jobs.py) generates a batch of tiny throwaway jobs so you can exercise the whole pipeline end-to-end in a few minutes without preparing real workloads.
+For a small end-to-end test, use [`job_test/create_test_jobs.py`](job_test/create_test_jobs.py) and the [example below](#example-usage).
 
 ## Supported Applications
 
-Built-in: **lammps-kk**, **lammps**, **gromacs**, **qe**, **vasp**, **orca**, **python**, **julia**. Custom apps can be registered via `config.yaml`. Full details, per-app notes, status reporting protocol, and custom-app templates: [`docs/apps.md`](docs/apps.md).
+Built-in identifiers are `lammps-kk`, `lammps`, `gromacs`, `qe`, `vasp`, `orca`, `python`, and `julia`. Custom apps register through `config.yaml`.
+
+See [`docs/apps.md`](docs/apps.md) for input requirements, success checks, app-specific limits, status reporting, and custom-app templates.
 
 ## Supported HPC Systems
 
-ParslBox ships with 26 system configs covering PBS and SLURM machines. A few prominent ones:
+ParslBox ships 26 system configs. Frequently used examples include:
 
 | System | Scheduler | GPUs/Node | GPU Type | Cores/Node | MPI Backend |
-|--------|-----------|-----------|----------|------------|-------------|
+|---|---|---:|---|---:|---|
 | **aurora-gpu** | PBS | 6 | Intel Max 1550 | 208 | MPICH |
 | **aurora-tile** | PBS | 12 (6x2 tiles) | Intel Max 1550 | 208 | MPICH |
 | **polaris** | PBS | 4 | NVIDIA A100 | 64 | MPICH |
 | **perlmutter-gpu** | SLURM | 4 | NVIDIA A100 | 128 | srun |
-| **perlmutter-cpu** | SLURM | 0 (CPU-only) | — | 128 | srun |
+| **perlmutter-cpu** | SLURM | 0 | CPU-only | 128 | srun |
 | **kestrel-gpu** | SLURM | 4 | NVIDIA H100 | 128 | srun |
-| **kestrel-cpu** | SLURM | 0 (CPU-only) | — | 104 | srun |
+| **kestrel-cpu** | SLURM | 0 | CPU-only | 104 | srun |
 
-The full list, notes on which configs have not yet been run on their systems, and how to add your own: [`docs/hpc-systems.md`](docs/hpc-systems.md). Adding a system is a small change: one config module plus one entry in the loader registry.
-
-Each system defines its own MPI defaults, scheduler templates, and resource detection methods. New systems are config classes inheriting from `SystemConfig`.
-
-**Launcher placement:** most configs use `SimpleLauncher`, which concentrates all workers on the head node. For very large runs (above ~10k workers) head-node RAM becomes the scaling ceiling, so some configs instead place one Parsl manager per compute node (workers distributed across nodes): `perlmutter-gpu-srun` is a `SrunLauncher` variant of `perlmutter-gpu` for this purpose, and `aurora-tile` uses `MpiExecLauncher` per-node placement by default.
+See [`docs/hpc-systems.md`](docs/hpc-systems.md) for the full list, untested-config caveats, and the steps for adding a system. Launcher variants such as `perlmutter-gpu-srun` and `aurora-tile` use different Parsl manager placement. Their config classes, not a universal scaling guarantee, define that behavior.
 
 ## Programmatic API (Python)
 
-ParslBox provides a Python API for scripts and AI agents. The API delegates to core logic inside the command modules, ensuring CLI and API behavior stay in sync.
+```python
+from parslbox.api import ParslBox
 
-Main methods:
+pbx = ParslBox()  # uses the default database and config
+```
+
+Common methods include:
+
 - `add_jobs(paths, app, config, ...)`
 - `update_jobs(job_ids, ...)`
-- `list_jobs(...)` — returns all jobs when called with no filters
-- `filter_jobs(...)` — returns job IDs matching filters (status, app, tag, path, input)
-- `get_job(job_id)`, `get_jobs_by_ids(ids)`
-- `remove_job`, `remove_jobs`, `remove_all_jobs`
-- `resource_requirements(system, job_ids=None)` — how many nodes the jobs need
-- `command_lines(system, job_ids=None)` — preview the MPI/srun launch line
-- `qsub(...)` — submit via PBS
-- `sbatch(...)` — submit via SLURM
-- `run(...)` — reserved; raises `NotImplementedError` (use the `pbx run` CLI)
-- `qdel(jobid, grace=30)` / `scancel(jobid, grace=30)` — graceful cancel of a running PBX batch job (SIGTERM → wait `grace` seconds → hard kill)
+- `list_jobs(...)` and `filter_jobs(...)`
+- `get_job(job_id)` and `get_jobs_by_ids(ids)`
+- `remove_job`, `remove_jobs`, and `remove_all_jobs`
+- `resource_requirements(system, job_ids=None)`
+- `command_lines(system, job_ids=None)`
+- `qsub(...)`, `sbatch(...)`, `qdel(...)`, and `scancel(...)`
+- `local_init(...)`, `local_status(...)`, `local_push(...)`, and `local_pull(...)`
 
-Exceptions: `ParslBoxError`, `ValidationError`, `JobNotFoundError`
+`run(...)` is reserved and raises `NotImplementedError`. Use the `pbx run` CLI for in-allocation execution.
 
-Full per-method reference with examples: [`docs/api-details.md`](docs/api-details.md).
+The full method reference is in [`docs/api-details.md`](docs/api-details.md). The standalone agent index is [`skills/parslbox-api/SKILL.md`](skills/parslbox-api/SKILL.md).
 
 ## Agentic usage
 
-ParslBox ships an **MCP server** and three **agent skills** (`parslbox-cli`, `parslbox-api`, `pbx-setup`) that drop into any agentic harness — [Claude Code](https://claude.com/claude-code), [OpenCode](https://opencode.ai), or anything that speaks MCP. The MCP server exposes job add/submit/query/cancel as callable tools; the skills teach the agent the `pbx` CLI and the Python API, and walk a first-time setup end to end. Install the MCP dependencies with `pip install ".[agentic]"`.
+ParslBox includes an MCP server and three agent skills: `parslbox-cli`, `parslbox-api`, and `pbx-setup`. Install MCP dependencies with:
 
-See [`docs/agentic_usage.md`](docs/agentic_usage.md) for full setup — adding the MCP server and skills to Claude Code and OpenCode — plus best practices for driving parslbox from an agent.
+```bash
+pip install ".[agentic]"
+```
+
+See [`docs/agentic_usage.md`](docs/agentic_usage.md) for server modes, Claude Code and OpenCode configuration, skill installation, database selection, timeouts, and batching practices.
 
 ## Commands Overview
 
-Full per-command reference with examples lives in [`docs/commands.md`](docs/commands.md).
+See [`docs/commands.md`](docs/commands.md) for every `pbx` subcommand, flag, default, and failure mode. The standalone CLI index is [`skills/parslbox-cli/SKILL.md`](skills/parslbox-cli/SKILL.md).
 
 ## Running on a remote machine
 
-`pbx local` turns a directory into a project whose database stores the paths jobs will have on an HPC machine, so work authored on a laptop runs there unchanged.
+`pbx remote` turns a directory into a project whose database stores the paths jobs will have on the HPC machine:
 
 ```bash
 mkdir ~/work/proj1 && cd ~/work/proj1
-pbx local init                                     # prints the export line to run
+pbx remote init                                     # prints the export line to run
 export PBX_DB_PATH="$PWD/job_database_pbx-local.db"
 
-mkdir run_a && pbx add run_a -a python -c aurora-gpu -i run.py -e pass
+mkdir run_a
+cp /path/to/parslbox/job_test/hello_affinity.py run_a/run.py
+pbx add run_a -a python -c aurora-gpu -i run.py -e pass
 pbx qsub -c aurora-gpu -N run1 -q debug --select 1 -T 30 -A myproject
-pbx local status                                   # who is ahead, endpoint health
-pbx local pull                                     # bring progress back
+pbx remote status                                   # compare both copies and check the endpoint
+pbx remote pull                                     # bring database progress back
 ```
 
-Needs `pip install ".[remote]"` **here** — the extra is client-side — plus a running Globus Compute endpoint on the remote machine with parslbox importable in its environment. The endpoint needs neither the `remote` extra nor a working parsl; the only parslbox code that runs there is `submit_job`. Full walkthrough: [`docs/remote-workflow.md`](docs/remote-workflow.md).
+The copy uses the supplied affinity script; replace `/path/to/parslbox` with your checkout. Before submission, the corresponding `<remote_root>/run_a/run.py` must exist on HPC. Copy the job directory there first, or configure Transfer and add `--push-dirs` to `pbx qsub`. Database synchronization alone does not copy inputs.
+
+Install the `remote` extra on the authoring machine and run a Globus Compute endpoint on the HPC machine. Update ParslBox in the authoring, endpoint, and any separate direct-submission environments.
+
+Submission routing depends on the selected database:
+
+- A valid authoring `.pbxlocal.yaml` pushes the database, submits through Globus Compute, and pulls the database back. Each push writes or refreshes `.pbxremote.yaml` beside the HPC database.
+- A valid HPC `.pbxremote.yaml` or no marker submits directly and therefore needs scheduler access on that machine.
+- An invalid destination marker refuses submission. A valid HPC marker takes precedence over a stray authoring marker and emits a warning.
+- The CLI command is `pbx remote` only. `--no-local` and the Python/MCP `no_local` argument were removed. The Python/MCP `local_*` method and tool names are unchanged.
+- The migration does not add a scheduler-free workstation profile. Direct submission still requires a supported scheduler and access to it.
+
+See [`docs/remote-workflow.md`](docs/remote-workflow.md) for setup, directory transfers, sync conflicts, and failure recovery.
 
 ## Environment variables
 
-pbx reads four **shell** environment variables to locate its config, database, and pace job submissions. These are set in your shell (via `export`) — **not** inside `config.yaml`. `pbx config` prints copy-paste-ready `export` lines at the end of its output when relevant.
+Common pbx shell environment variables include the following. Set them with `export`, not inside `config.yaml`.
 
 | Variable | Purpose | Default when unset |
 |---|---|---|
 | `PBX_CONFIG_PATH` | Location of `config.yaml` | `~/.parslbox/config.yaml` |
 | `PBX_DB_PATH` | Location of the SQLite job database | `~/.parslbox/job_database_pbx.db` |
-| `PBX_RUN_DELAY` | Seconds to sleep between consecutive job submissions | `0.2` — bump up on systems like Perlmutter where rapid `srun` invocations can overload `slurmctld` |
-| `PBX_GLOBUS_CLIENT_ID` | Native App client id used to log in to Globus Transfer. Only needed to move job directories with `pbx local push --with-dirs`; the database itself syncs over the Compute endpoint without it | unset — Transfer refuses with instructions |
-
-If you `echo $PBX_DB_PATH` in a fresh shell and get an empty line, that's the intended "not set" state — pbx falls back to the defaults above. Nothing is wrong.
-
-### How to set them
+| `PBX_RUN_DELAY` | Seconds to sleep between consecutive job dispatches | `0.2`; increase it if rapid `srun` calls overload `slurmctld` |
+| `PBX_GLOBUS_CLIENT_ID` | Native App client ID for Globus Transfer | Unset; needed only for directory transfers |
 
 ```bash
-# In your current shell (temporary — must re-export in each new shell):
-export PBX_CONFIG_PATH=/scratch/mycfgs                # dir → <dir>/config.yaml
-export PBX_DB_PATH=/scratch/mydbs                     # dir → <dir>/job_database_pbx.db
+export PBX_CONFIG_PATH=/scratch/mycfgs                # dir -> <dir>/config.yaml
+export PBX_DB_PATH=/scratch/mydbs                     # dir -> <dir>/job_database_pbx.db
 export PBX_RUN_DELAY=0.5
 ```
 
-For persistence across shells, add the same lines to your shell profile (`~/.bashrc`, `~/.zshrc`, etc.).
+Add the same lines to your shell profile for persistence.
 
-### `PBX_DB_PATH` accepts three forms
+### Path forms
 
-pbx normalizes the value at read time. **The value must be an absolute path** —
-a relative one would resolve against whatever directory you happen to be in, and
-against the allocation's working directory inside a batch job. pbx errors out
-instead of guessing. `~` is expanded.
+`PBX_DB_PATH` and `PBX_CONFIG_PATH` must be absolute. `~` is expanded. Relative paths are rejected because a batch allocation could resolve them against a different working directory.
 
 ```bash
-export PBX_DB_PATH=$(pwd)                             # current dir  → <cwd>/job_database_pbx.db
-export PBX_DB_PATH=/path/to/project/dir               # any dir      → <dir>/job_database_pbx.db
-export PBX_DB_PATH=/path/to/project/mydb.db           # explicit .db file name (must end in .db)
-export PBX_DB_PATH=./mydb.db                          # ✗ error: must be absolute
+export PBX_DB_PATH=$(pwd)                             # current dir -> <cwd>/job_database_pbx.db
+export PBX_DB_PATH=/path/to/project/dir               # dir -> <dir>/job_database_pbx.db
+export PBX_DB_PATH=/path/to/project/mydb.db           # explicit .db file
+export PBX_DB_PATH=./mydb.db                          # error: must be absolute
 ```
 
-`PBX_CONFIG_PATH` similarly accepts either a directory (pbx appends `config.yaml`)
-or a full path to a `.yml`/`.yaml` file, and is held to the same absolute-path rule.
+`PBX_CONFIG_PATH` accepts a directory or a `.yml`/`.yaml` file. A directory receives the default filename shown above. For CLI commands, a `PBX_DB_PATH` directory receives `job_database_pbx.db`; marked remote projects refuse that wrong filename and require the explicit `job_database_pbx-local.db` path. Only MCP `use_database` resolves a marked project directory directly to the `-local.db` file.
 
-> **Note:** these are shell env vars — they are not read from, or set inside, `config.yaml`.
+### Propagation and run directory
 
-### Propagation
+Direct submission writes the selected `PBX_DB_PATH` and `PBX_CONFIG_PATH` into `submit.sh` and forwards `PBX_RUN_DELAY` when it is set. Authoring submission uses the HPC database and remote config instead. `PBX_GLOBUS_CLIENT_ID` is used by the local Transfer client and is not needed inside the allocation.
 
-All three env vars are automatically forwarded into the `pbx qsub`/`pbx sbatch` submission scripts, so the batch job sees the same config/DB paths as your login shell.
-
-### Run directory
-
-The default run directory (`~/.parslbox/runs/<timestamp>/`) is not env-var-controlled. Override per-run via the `--rundir /custom/path` CLI flag on `pbx qsub` / `pbx sbatch`. `pbx run` takes `--rundir` as well as its original `--run-dir`, and accepts either in a generated script.
+For direct submission, the default run directory is `~/.parslbox/runs/<timestamp>/`. Override it with `--rundir /custom/path` on `pbx qsub` or `pbx sbatch`. Authoring submission instead defaults to `<remote_root>/pbx_runs/<timestamp>/`; see the [remote workflow](docs/remote-workflow.md#submit-from-the-authoring-copy). `pbx run` accepts both `--rundir` and the older `--run-dir` spelling.
 
 ## Resource Manager
 
-- **Single-node GPU jobs:** Assign specific GPU IDs (e.g., 0,1) so multiple jobs can share a node
-- **CPU-only jobs:** Use `--nocc` for fractional node occupancy (e.g., 0.25); multiple jobs co-reside up to 1.0
-- **Multi-node jobs:** Exclusive free nodes with MPI hostlist generation
-- **Non-MPI apps:** Resource launcher constrains execution to assigned node/resources
-- **Dependency-aware scheduling:** Jobs dispatch once their parents finish and resources free up (parents satisfy on `Done`/`Warning`)
-- **Node health tracking:** Quarantine a node only after multiple *distinct* jobs fail on it (a single job's crash — even a multi-node one — never quarantines a node), auto-recover when healthy
+- Single-node GPU jobs can share a node with explicit GPU assignments.
+- CPU-only jobs use `--nocc` for fractional node occupancy.
+- Multi-node jobs receive exclusive free nodes and an MPI hostlist.
+- Dependencies dispatch after parents reach `Done` or `Warning` and resources become available.
+- Node health tracking counts distinct jobs with node-suspicious failures before quarantine. One job cannot quarantine a node by itself.
 
-### MPI CPU Binding
-
-ParslBox generates MPI launch commands with CPU binding flags appropriate for each job type (subnode, fullnode, multinode) and scheduler:
-
-- **PBS systems (mpiexec/MPICH, mpirun/OpenMPI):** Configurable via `cpu_bind_method` in the `mpi:` config section. Options: `none`, `rankfile`, `list`, `depth`. The `rankfile` and `list` methods provide GPU-affinity-aware core assignments.
-- **SLURM systems (srun):** Native SLURM resource binding. Full/multi-node GPU: `--gpus-per-node` + `--gpu-bind=map_gpu|mask_gpu` with `--cpu-bind=cores|threads`. Sub-node GPU: `--gpu-bind=map_gpu:{pbx_gpu_ids}` + `--cpu-bind=mask_cpu:{hex}`. All srun jobs include `--overlap` (required when running under `SrunLauncher`-based configs like `perlmutter-gpu-srun`; also enables sub-node packing) and `-N {nodes}` for explicit node control.
-
-Details: [`parslbox/resource_manager/README.md`](parslbox/resource_manager/README.md)
+See [`parslbox/resource_manager/README.md`](parslbox/resource_manager/README.md) for rank distribution, MPI binding, overrides, and the untested SLURM shared-allocation caveats.
 
 ## Job Lifecycle
 
-Statuses:
-- Ready → Submitted → Running → Done | Failed | Killed
-- Restart → Resubmitted → Running → … — the restart path. `Submitted`/`Resubmitted` are the *claimed* states: a `pbx run` atomically flips a job to `Submitted` (from `Ready`) or `Resubmitted` (from `Restart`), stamping its batch id (`sched_job_id`) so multiple concurrent runs sharing one DB never double-claim.
-- Warning — if an app returns an invalid/unknown status (satisfies dependencies like `Done`)
-- Killed — when walltime is exceeded **in a no-respawn run**, or whenever the user runs `pbx qdel`/`pbx scancel`. At shutdown the orchestrator reconciles its own jobs per state: `Running → Killed` (or `Restart`/`Failed` in a `--respawn` run), and claimed-but-not-yet-running jobs go back to the pool (`Submitted → Ready`, `Resubmitted → Restart`). If the signal handler can't finish its DB writes in time, a post-kill reconciliation step in `pbx qdel`/`scancel` applies the same per-state rules, scoped to the killed batch's `sched_job_id`.
-- Restart — set by either the user (`pbx update --status Restart`) or by the orchestrator in a `--respawn` chain at walltime. Either way, the next `pbx run` calls the app's `restart()` hook lazily per-job as each `Restart` row is dispatched (patch fields and re-run / re-run as-is / mark Failed), right after resources are assigned.
+The main statuses are `Ready`, `Submitted`, `Running`, `Done`, `Failed`, `Killed`, `Restart`, `Resubmitted`, and `Warning`.
 
-Full state-transition table and end-to-end chain walkthrough: [`docs/pbx-run-details.md`](docs/pbx-run-details.md).
+`Submitted` and `Resubmitted` are claimed states. An orchestrator atomically claims `Ready -> Submitted` or `Restart -> Resubmitted` and stamps its batch ID. Claimed jobs that never start return to `Ready` or `Restart` during shutdown. Without respawn, a job observed as `Running` becomes `Killed` at ordinary walltime expiry or external cancellation. With a positive respawn counter, walltime marks running jobs `Restart`; with zero, it marks them `Failed`. External cancellation attempts `Killed` and does not continue the signaled orchestrator's chain.
+
+`Restart` invokes the app's `restart()` hook at dispatch, whether the status came from `pbx update` or a respawn chain. Apps without a restart implementation mark the job `Failed`.
+
+See [`docs/pbx-run-details.md`](docs/pbx-run-details.md) for walltime, cancellation, restart, and respawn behavior.
 
 ## Example usage
 
 ### First-time test drive (`job_test/`)
 
-The fastest way to verify a fresh install and see the whole pipeline in action:
-
 ```bash
 cd job_test
-python create_test_jobs.py <config_name> --python hello_affinity.py 3 --tag firstrun
+CONFIG_NAME="polaris"
+QUEUE="prod"
+SELECT="2:ncpus=64:ngpus=4"
+PROJECT="myproject"
+
+python create_test_jobs.py "$CONFIG_NAME" --python hello_affinity.py 3 --tag firstrun
+pbx ls -t firstrun
+pbx qsub -c "$CONFIG_NAME" -N firstrun -q "$QUEUE" \
+  --select "$SELECT" -T 15 -A "$PROJECT" -t firstrun
 ```
 
-This creates 3 tiny Python jobs (using [`hello_affinity.py`](job_test/hello_affinity.py), which just prints per-rank CPU/GPU affinity) under `job_test/tests/python/` and registers them with pbx. Then submit them:
+Here the generator creates three Python jobs under `job_test/tests/python/` with single-GPU, multi-GPU, and one- or two-node shapes. One node does not fit every generated shape. This two-node Polaris example accommodates the largest shape; replace the settings for your system and queue. For SLURM, use a partition and a node count such as `SELECT="2"`. `-A` is optional when the site does not require an account.
 
-```bash
-pbx ls -t firstrun               # confirm the jobs got registered
-pbx qsub -c <config_name> -N firstrun -q <queue> --select 1 -T 15 -A <project> -t firstrun
-```
+[`hello_affinity.py`](job_test/hello_affinity.py) prints per-rank CPU/GPU affinity and reports success. The generator also supports LAMMPS, Julia, and VASP. See [`job_test/README.md`](job_test/README.md) and `python create_test_jobs.py --help`.
 
-`create_test_jobs.py` supports LAMMPS, Python, Julia, and VASP job creation with varied resources and dependencies — see its `--help` for the full menu. Other useful files in [`job_test/`](job_test/):
+### Larger workflows (`examples/`)
 
-- `hello_affinity.py` / `hello_affinity_julia.jl` — affinity-printing scripts; drop-in `--input` targets for the `python` / `julia` apps
-- `test_dynamic_jobs/` — self-spawning workload for exercising the `--dynamic` job-discovery flow
+- [`examples/strong_scaling/`](examples/strong_scaling/) creates and analyzes LAMMPS strong-scaling jobs.
+- [`examples/weak_scaling/`](examples/weak_scaling/) replicates a small LAMMPS structure for weak-scaling jobs.
+- [`examples/chemgraph_parslbox_example/`](examples/chemgraph_parslbox_example/) connects ChemGraph to the MCP server over HTTP.
 
-### Realistic workflows (`examples/`)
-
-Longer, production-style orchestrations with their own READMEs and analysis scripts:
-
-- [`examples/strong_scaling/`](examples/strong_scaling/) — LAMMPS strong scaling orchestration with automated analysis and publication-ready plots
-- [`examples/weak_scaling/`](examples/weak_scaling/) — LAMMPS weak scaling orchestration with intelligent system replication
-- [`examples/chemgraph_parslbox_example/`](examples/chemgraph_parslbox_example/) — MCP server integration with ChemGraph AI agent
+Each directory has its own README. Check its commands against the checked-in scripts before running a workflow.
 
 ## Contributing
 
-Issues and PRs welcome at:
-- https://github.com/fbhuiyan2/parslbox/issues
+Issues and PRs are welcome at <https://github.com/fbhuiyan2/parslbox/issues>.
 
-## License
+## License and credit
 
 Author and developer: Fakhrul Hasan Bhuiyan
 
 Copyright Argonne UChicago LLC, 2026. All rights reserved.
+
+Manuscript supporting materials are indexed in [`paper/README.md`](paper/README.md).

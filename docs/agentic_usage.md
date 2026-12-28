@@ -1,264 +1,209 @@
 # Agentic usage
 
-ParslBox is built to be driven by an AI agent as well as by hand. It ships two things you can add to any agentic harness:
+ParslBox provides an MCP server and three standalone skills for AI agents:
 
-- **An MCP server** — exposes job add/submit/query/cancel as callable tools.
-- **Three skills** — `parslbox-cli` (the `pbx` shell commands), `parslbox-api` (the Python `ParslBox` API), and `pbx-setup` (a playbook that installs parslbox and writes a complete config from scratch; invoke it as `/pbx-setup`). Each is a self-contained directory under [`skills/`](../skills).
+- `parslbox-cli` covers `pbx` shell commands.
+- `parslbox-api` covers the Python `ParslBox` API.
+- `pbx-setup` covers installation and config authoring.
 
-Install the MCP dependencies with `pip install ".[agentic]"`.
-
----
+Install MCP dependencies with `pip install ".[agentic]"`. Skill sources live under [`skills/`](../skills).
 
 ## MCP server
 
-Start the server in either mode:
+Start the server in one of these modes:
 
 ```bash
-# HTTP mode (standalone server, default port 9795)
+# HTTP on the default port 9795
 python -m parslbox.mcp.mcp_server
 
-# HTTP mode on a different port (if 9795 is already in use)
+# HTTP on another port
 python -m parslbox.mcp.mcp_server --port 8080
 
-# stdio mode (for editor/agent integration)
+# stdio for editor and agent integration
 python -m parslbox.mcp.mcp_server --stdio
 ```
 
-Exposed tools: `use_database`, `add_jobs`, `submit_pbs_job`, `submit_slurm_job`, `cancel_pbs_job`, `cancel_slurm_job`, `remove_jobs`, `update_jobs`, `filter_jobs`, `list_jobs`, `get_job`, `get_jobs`, `get_resource_requirements`, `get_command_lines`, `local_init`, `local_status`, `local_push`, `local_pull`.
+Exposed tools are `list_systems_and_apps`, `use_database`, `add_jobs`, `submit_pbs_job`, `submit_slurm_job`, `cancel_pbs_job`, `cancel_slurm_job`, `remove_jobs`, `update_jobs`, `get_resource_requirements`, `get_command_lines`, `filter_jobs`, `list_jobs`, `get_job`, `get_jobs`, `local_init`, `local_status`, `local_push`, and `local_pull`.
 
-### Which database the server is on
+### Database selection
 
-The server binds to `PBX_DB_PATH` when it starts and keeps that binding for its whole life. It does **not** follow the caller's working directory, and it cannot see an `export PBX_DB_PATH=...` run in a shell afterwards — that is a different process. (The `pbx` CLI is unaffected: it re-reads the environment on every invocation.)
+The server binds to `PBX_DB_PATH` at startup. It does not follow the caller's working directory or later exports in another process. The CLI re-reads its environment on each invocation.
 
-`use_database` changes the binding for the rest of the session, so one agent session can move between projects:
+`use_database` changes the binding for the rest of the server session:
 
+```text
+use_database(path="/lus/flare/projects/kappa-cusic")   # or a .db file
 ```
-use_database(path="/lus/flare/projects/kappa-cusic")   # or a .db file directly
-```
 
-A directory holding a `.pbxlocal.yaml` resolves to its `job_database_pbx-local.db`; any other directory resolves to `job_database_pbx.db`. Relative paths are refused, and so is a database that does not exist — a typo would otherwise bind the session to a new empty database that looks like a project with no jobs. Pass `create=true` to start one deliberately, or `config_path` when the project has its own `config.yaml` (needed when it declares its own custom apps).
+For MCP `use_database`, a directory containing `.pbxlocal.yaml` or `.pbxremote.yaml` resolves to `job_database_pbx-local.db`. Any other directory resolves to `job_database_pbx.db`. The marked-directory rule is specific to MCP; CLI directory resolution appends `job_database_pbx.db`, and marked project commands refuse that wrong filename. Relative paths and missing databases are refused so a typo cannot silently open an empty project. Pass `create=true` to create an ordinary database deliberately, or `config_path` when the project declares custom apps in its own `config.yaml`.
 
-Every job tool prefixes its answer with the database it used:
+An invalid `.pbxremote.yaml`, including a missing or mismatched database, prevents startup when that database is selected. `use_database` refuses the switch and keeps the previous binding. `create=true` does not bypass destination validation.
 
-```
+Every job tool prefixes its answer with the selected database:
+
+```text
 db: kappa-cusic (/lus/flare/projects/kappa-cusic/job_database_pbx.db)
 ```
 
-If that line names the wrong project, call `use_database` rather than acting on the result.
+Check this line before acting on a result. Call `use_database` if it names the wrong project.
 
-The four `local_*` tools drive a [local project](remote-workflow.md): a directory whose database stores the paths jobs will have on a remote HPC machine, so an agent can author work on one machine and submit it on another. `local_init` takes an absolute `directory` — the MCP server's working directory is usually not the caller's. In a local project `submit_pbs_job` / `submit_slurm_job` push, submit on the remote's Globus Compute endpoint, and pull back; `no_local` opts out.
+### Remote projects and removed arguments
 
-For an HTTP client example, see [`examples/chemgraph_parslbox_example/`](../examples/chemgraph_parslbox_example/).
+The four `local_*` tools manage the authoring copy of a [remote project](remote-workflow.md). The MCP `local_init` schema asks for an absolute `directory` because the server's working directory may differ from the caller's. The Python layer normalizes relative paths with `Path(directory).absolute()` rather than rejecting them in the schema. Use absolute paths in MCP calls so the intended project root is unambiguous.
 
-### Tool arguments
+`submit_pbs_job` and `submit_slurm_job` route by the selected database:
 
-Each tool's description ends with its argument list, generated from the schema:
+- A valid authoring marker pushes, submits through Globus Compute, and pulls.
+- A valid HPC destination marker or no marker submits directly from the server and needs scheduler access.
+- An invalid destination marker refuses submission.
+- A valid destination marker takes precedence over a stray authoring marker and reports a warning.
 
-```
-Arguments, all inside the single `params` object:
-  paths (array, required)
-  app (string, required)
-  config (string, required)
-  nnodes (integer, optional, default 1)
-  ...
-```
+The `local_*` tools refuse to manage the HPC copy. `no_local` was removed from both submission tools and has no replacement argument. Python `local_*` names are unchanged. No scheduler-free workstation profile was added.
 
-The arguments are also in the JSON schema, but there they sit behind a `$ref`
-that some models do not follow — they guess at the shape of `params` and the
-call is malformed before any validation runs. Restating the names costs a few
-dozen tokens and removes that failure.
+See [`examples/chemgraph_parslbox_example/`](../examples/chemgraph_parslbox_example/) for an HTTP client example. Its checked-in client uses port 9005, so align the server and client ports rather than copying the default blindly.
 
-`remove_jobs` and `update_jobs` take job ids the way the CLI does — plain
-ids, ranges, or a mix:
+### Tool arguments and failures
 
-```
+Each tool description ends with an argument list generated from its schema. Arguments sit inside one `params` object. The text list repeats the JSON schema because some models do not follow its `$ref` and otherwise malform the call.
+
+`remove_jobs` and `update_jobs` accept plain IDs, ranges, or a mixture:
+
+```python
 update_jobs(params={"job_ids": [1, 2, "5-10"], "ngpus": 6})
 ```
 
-`update_jobs` applies the same change to every id in one call. Prefer a range
-over listing every id: transcribing a long id list from a previous tool's
-output is where bulk removals go wrong.
+One `update_jobs` call applies the same change to every ID. Ranges cannot extend past the last database ID. `remove_jobs` is all-or-nothing and names missing IDs in range notation.
 
-A range may not reach past the last job in the database, so a slipped
-keystroke turning `1-10` into `1-100000000` comes back as an error rather
-than as a very long pause. `remove_jobs` is additionally all-or-nothing: if
-any id does not exist, nothing is removed and the missing ones are named in
-the same range notation (`No job with id 6-40`).
+Unknown arguments are rejected with the valid names:
 
-An unknown argument is rejected rather than ignored, and the error names the
-valid ones:
-
-```
+```text
 Unknown argument(s) ['nodes', 'tags']. Valid arguments: ['app', 'app_args',
 'config', ..., 'ngpus', 'nnodes', ..., 'tag']
 ```
 
-Previously an unrecognised key was silently dropped, so `nodes=4` instead of
-`nnodes=4` stored the default and the tool still answered "Successfully
-added" — a wrong database reported as success.
+Schema validation prevents mistakes such as `nodes=4` being silently ignored in favor of the default `nnodes=1`.
 
+`add_jobs` exposes `parent_tag`, but the shared validator currently adds only jobs already marked `Done` at registration. It does not enroll pending jobs with that tag or update dependencies as they finish; no matching `Done` jobs produces a warning and no tag-derived parents. The schema description says "Wait for all jobs with this tag to complete", which is broader than the implementation. Use explicit `parents` IDs for pending dependencies.
 
-### Add the MCP server to Claude Code (user scope — available in every directory)
+## Add the MCP server to Claude Code
+
+The ParslBox behavior above comes from the checked-in implementation. The harness settings below are integration examples, not behavior verified by this checkout. Confirm supported keys, scope, timeout units, environment variables, skill paths, and reload commands against your installed harness's documentation.
+
+A Claude Code user-scope example is:
 
 ```bash
 claude mcp add-json parslbox -s user '{"command":"/path/to/your/parslbox_env/bin/python","args":["-m","parslbox.mcp.mcp_server","--stdio"],"cwd":"/path/to/parslbox-repo-dir"}'
 ```
 
-Replace both paths with your own:
-- `command` → the `python` inside your parslbox environment (find it with `which python` after activating that environment)
-- `cwd` → your local parslbox repo directory
+Replace `command` with the Python from the activated ParslBox environment and `cwd` with the local checkout. Confirm the `add-json` syntax and connection-check command in your Claude Code documentation.
 
-Then restart Claude Code and run `/mcp` to confirm `parslbox` is connected.
+For project-scoped discovery, the checked-in [`.mcp.json`](../.mcp.json) is a template, not a ready-to-run configuration. Replace its `command` and `cwd` placeholders and verify that your Claude Code version accepts `mcpServers` and project-scoped discovery before launching from the checkout.
 
-**Project-scoped alternative:** the repo also ships a [`.mcp.json`](../.mcp.json) for automatic discovery — Claude Code launched from the repo directory will offer to connect. Edit its two `/path/to/...` placeholders first. Use this if you only want parslbox available when working inside the repo; use the `add-json` command above for it everywhere.
+## Add the MCP server to OpenCode
 
-### Add the MCP server to OpenCode (user level)
-
-Add the `parslbox` MCP server to your global OpenCode config so it's available in every project. Edit `~/.config/opencode/opencode.json` and add an `mcp` block (merge it alongside any existing keys):
+The [OpenCode V2 MCP reference](https://opencode.ai/docs/mcp-servers) uses `mcp.servers` for per-server settings. This example uses the native V2 shape:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "parslbox": {
-      "type": "local",
-      "command": [
-        "/path/to/your/parslbox_env/bin/python",
-        "-m",
-        "parslbox.mcp.mcp_server",
-        "--stdio"
-      ],
-      "cwd": "/path/to/parslbox-repo-dir",
-      "enabled": true,
-      "timeout": 120000
+    "servers": {
+      "parslbox": {
+        "type": "local",
+        "command": [
+          "/path/to/your/parslbox_env/bin/python",
+          "-m",
+          "parslbox.mcp.mcp_server",
+          "--stdio"
+        ],
+        "cwd": "/path/to/parslbox-repo-dir",
+        "environment": {
+          "PBX_DB_PATH": "/path/to/job_database_pbx.db",
+          "PBX_CONFIG_PATH": "/path/to/config.yaml"
+        },
+        "timeout": {
+          "startup": 30000,
+          "catalog": 30000,
+          "execution": 43200000
+        }
+      }
     }
   }
 }
 ```
 
-Replace both paths with your own:
-- `command[0]` → the `python` inside your parslbox environment (find it with `which python` after activating that environment)
-- `cwd` → your local parslbox repo directory
-- `timeout` → how long (ms) OpenCode waits for the server; `120000` = 120s (see [Before you launch](#before-you-launch-env-vars-warm-up-and-timeouts))
+Replace the example paths with absolute values for your checkout and environment. `cwd` and `environment` are optional. The V2 shape omits `enabled`; `disabled: true` disables a server, and the default is connected. Timeout values are milliseconds. `startup` and `catalog` default to 30000, while `execution` defaults to 12 hours, or 43200000 ms.
 
-Restart OpenCode, then run `opencode mcp list` to confirm `parslbox` is connected.
+### Environment, warm-up, and timeouts
 
-### Before you launch: env vars, warm-up, and timeouts
+The server reads `PBX_DB_PATH` and `PBX_CONFIG_PATH` at startup. OpenCode V2 accepts the optional per-server `environment` map shown above. Environment inheritance in other harnesses depends on that harness.
 
-The harness starts the MCP server for you, so get a few things ready **before** you launch Claude Code or OpenCode.
-
-1. **Set the environment variables parslbox needs** (e.g. `PBX_DB_PATH`, `PBX_CONFIG_PATH`) in the shell you launch the harness from — the MCP server inherits that environment. Both must be absolute paths:
+1. Set absolute `PBX_DB_PATH` and `PBX_CONFIG_PATH` values before launching the harness:
 
    ```bash
    export PBX_DB_PATH=/path/to/job_database_pbx.db
    export PBX_CONFIG_PATH=/path/to/config.yaml
    ```
 
-2. **Warm up parslbox** with one `pbx` command in that same shell:
+2. Run one `pbx ls` in that shell. Cold imports and metadata lookups can be slow on shared filesystems, and the first request may otherwise hit the client timeout.
+
+3. Allow about 120 seconds for cold starts. The following example sets `MCP_TIMEOUT` and `MCP_TOOL_TIMEOUT` to 120000. This checkout does not verify that Claude Code reads either variable, so confirm their names and units in its documentation. OpenCode V2 instead uses the per-server `timeout` object shown above:
 
    ```bash
-   pbx ls
+   export MCP_TIMEOUT=120000
+   export MCP_TOOL_TIMEOUT=120000
    ```
 
-   On large shared filesystems (e.g. Aurora), the *first* `pbx` call can be slow — cold Python imports plus metadata lookups over the parallel filesystem. Warming the cache first lets the MCP server start quickly enough to beat the harness's connect timeout. Skip it and the harness may try to start the server, hit the timeout, and keep retrying.
-
-3. **Raise the MCP timeout to ~120s** so a cold start isn't killed:
-
-   - **Claude Code** — set before launching:
-     ```bash
-     export MCP_TIMEOUT=120000        # server startup (ms)
-     export MCP_TOOL_TIMEOUT=120000   # long-running tool calls (ms)
-     ```
-   - **OpenCode** — add `"timeout": 120000` to the `parslbox` block in `opencode.json` (shown above).
-
-Putting it together for a Claude Code session:
+A combined Claude Code launch looks like this:
 
 ```bash
 export PBX_DB_PATH=/path/to/job_database_pbx.db
 export MCP_TIMEOUT=120000
 export MCP_TOOL_TIMEOUT=120000
-pbx ls        # warm up
-claude        # (OpenCode: just run `opencode` — its timeout lives in opencode.json)
+pbx ls
+claude
 ```
 
----
+## Install the skills
 
-## Skills
+Each skill directory is standalone and bundles its own `docs/`. Copying and symlinking both work.
 
-The skills live under [`skills/`](../skills) — `parslbox-cli`, `parslbox-api` and `pbx-setup`. Each directory is self-contained (it bundles its own `docs/`), so you can install it either by copying or by symlinking.
-
-### Where skills live
-
-- **Claude Code** reads `~/.claude/skills/<name>/`
-- **OpenCode** reads `~/.config/opencode/skills/`, **and also `~/.claude/skills/`** and `~/.agents/skills/`
-
-Because `~/.claude/skills/` is read by **both** tools, it's the best single home if you use both (see the conflict note below).
-
-### Install with the script (recommended)
+The installer detects supported harnesses and symlinks by default:
 
 ```bash
-scripts/install-skills.sh            # symlink into every harness it detects
+scripts/install-skills.sh
+scripts/install-skills.sh --harness claude,opencode
+scripts/install-skills.sh --all
+scripts/install-skills.sh --copy
+scripts/install-skills.sh --list
+scripts/install-skills.sh --check
+scripts/install-skills.sh --uninstall
 ```
 
-It scans your home directory for the locations known agent harnesses read
-(`~/.claude/skills`, `~/.config/opencode/skills`, `~/.codex/skills`,
-`~/.agents/skills`, `~/.cursor/skills`, `~/.gemini/skills`,
-`~/.pi/agent/skills`, `~/.copilot/skills`, `~/.config/agents/skills`, and a
-few more) and installs only where the harness is already present.
+Symlinks track later repository updates. `--copy` creates frozen snapshots that need refreshing after updates. The script does not replace directories it did not create, and `--uninstall` removes only its own installations. Installing the files does not verify slash-command registration; follow your harness's documented restart or reload procedure.
 
-```bash
-scripts/install-skills.sh --harness claude,opencode   # pick explicitly
-scripts/install-skills.sh --all                       # every known harness
-scripts/install-skills.sh --copy                      # frozen copies, not links
-scripts/install-skills.sh --list                      # what is detected/installed
-scripts/install-skills.sh --check                     # exit 1 if missing or stale
-scripts/install-skills.sh --uninstall                 # remove only what it added
-```
-
-Symlinks are the default so `git pull` updates the installed skills. The
-script never replaces a directory it did not create, and `--uninstall` leaves
-anything it did not install alone.
-
-If it writes into more than one location a single harness reads, it says so —
-see the note on double-loading below.
-
-### Install by copy (standalone snapshot)
+Manual Claude Code installation:
 
 ```bash
 cp -r skills/parslbox-cli skills/parslbox-api skills/pbx-setup ~/.claude/skills/
 ```
 
-A copy is frozen — re-copy after you pull repo updates.
-
-### Install by symlink (tracks the repo)
+Or use absolute symlinks:
 
 ```bash
 ln -s /abs/path/to/parslbox/skills/parslbox-cli ~/.claude/skills/parslbox-cli
 ln -s /abs/path/to/parslbox/skills/parslbox-api ~/.claude/skills/parslbox-api
-ln -s /abs/path/to/parslbox/skills/pbx-setup    ~/.claude/skills/pbx-setup
-# or: scripts/install-skills.sh --harness claude
+ln -s /abs/path/to/parslbox/skills/pbx-setup ~/.claude/skills/pbx-setup
 ```
 
-A symlink always reflects the repo, so `git pull` updates the skill automatically. Use absolute paths.
+The installer maps Claude to `~/.claude/skills/` and OpenCode to `~/.config/opencode/skills/`. It also warns about potential duplicate loading from `~/.claude/skills/` and `~/.agents/skills/`. Confirm which directories your installed harness scans and keep skill names unique across them.
 
-> Both methods work because each skill bundles its own `docs/` — nothing points outside the skill directory.
+## Agent operating practices
 
-### Using OpenCode and Claude Code together — avoid double-loading
-
-If you have Claude Code installed, put the skills **only** in `~/.claude/skills/`. OpenCode reads that location too, so both tools discover them from one place. Do **not** also add them under `~/.config/opencode/skills/` — OpenCode would then load each skill twice, and skill names must be unique across locations.
-
-(OpenCode-only, no Claude Code? Then `~/.config/opencode/skills/` is fine as the single home.)
-
----
-
-## Driving parslbox from an agent — best practices
-
-These are operational lessons for adding jobs at scale over MCP:
-
-- **One compact call beats many.** Prefer a single `add_jobs` with a `paths` list (one shared `app`/`config`/resources) over one call per job. Fewer round-trips, smaller payloads, less to go wrong.
-- **Bulk add with `all:<dir>` — use an absolute `<dir>`.** `all:<dir>` adds every subdirectory of `<dir>`. Over MCP, a bare `all` resolves against the **server's** working directory (usually not what you want), so always pass an absolute base dir.
-- **MCP calls are synchronous — big batches can hit the client timeout.** Adding hundreds/thousands of jobs can take longer than the client's response window. The call may report a timeout **while the database writes still commit** (each insert commits individually). Don't assume failure.
-- **On a timeout, verify then retry.** Check the DB with `list_jobs` / `filter_jobs` before re-issuing. Retries are safe: adds are idempotent via a `(path, in_file)` UNIQUE constraint — re-adding an existing job comes back as a failure, not a duplicate.
-- **In a local project, pull before you push.** `local_push` and `local_pull` refuse to overwrite a side that changed since the last sync rather than merging. `local_status` runs the same comparison without changing anything, so check it first and let the refusals be the safety net, not the workflow.
-- **Add sequentially, not in parallel.** Bulk adds serialize on SQLite's single writer lock; firing several `add_jobs` calls at once just makes them contend and raises the chance of a timeout.
-- **If you control the client timeout, raise it.** For OpenCode, add a `timeout` (ms) to the `mcp` block. Note OpenCode's `timeout` governs tool *fetching*, not necessarily each tool-call response — so pair it with the smaller-batch/sequential guidance above.
+- **Batch shared settings.** One `add_jobs` call with a `paths` list avoids repeated round trips when app, config, and resources are shared.
+- **Use absolute bulk paths.** `all:<dir>` adds every subdirectory of `<dir>`. Bare `all` resolves against the server's working directory.
+- **Add sequentially.** Concurrent writers contend for SQLite's single-writer lock and increase timeout risk.
+- **Expect synchronous calls to time out on large batches.** Inserts commit individually, so a client timeout does not prove rollback.
+- **Verify before retrying.** Query with `list_jobs` or `filter_jobs`. The `(path, in_file)` uniqueness constraint prevents duplicate rows, although re-adding an existing job reports a failure.
+- **Check sync direction before pushing or pulling.** `local_status` is read-only. Push and pull refuse to overwrite a side that changed since the last sync rather than merging.
+- **Use smaller batches when timeouts persist.** OpenCode V2 separates `timeout.startup`, `timeout.catalog`, and `timeout.execution` into millisecond limits rather than one metadata-only timeout.

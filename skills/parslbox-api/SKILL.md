@@ -1,75 +1,78 @@
 ---
 name: parslbox-api
-description: Help with the ParslBox Python API (`from parslbox.api import ParslBox`) — programmatic job add/list/filter/update/remove, scheduler submission (qsub/sbatch), cancellation (qdel/scancel), local-to-remote projects (local_init/status/push/pull), and orchestrator runs from Python scripts. Use when the user writes or debugs Python code that imports `parslbox`, instantiates `ParslBox()`, or wraps pbx in their own orchestrator. Do NOT use for `pbx` shell command questions — those go to parslbox-cli.
+description: Help with the ParslBox Python API (`from parslbox.api import ParslBox`), including job add/list/filter/update/remove, scheduler submission (qsub/sbatch), cancellation (qdel/scancel), and local-to-remote projects (local_init/status/push/pull). Use when the user writes or debugs Python code that imports `parslbox`, instantiates `ParslBox()`, or wraps pbx in their own scripts. Do NOT use for `pbx` shell command questions, which go to parslbox-cli.
 ---
 
 # ParslBox Python API
 
-Authoritative reference: [docs/api-details.md](docs/api-details.md). Read it for method signatures, parameter details, return shapes, and exception semantics. This skill is a fast index.
+Authoritative reference: [docs/api-details.md](docs/api-details.md). The skill is a short index for method selection and safety checks.
 
 ## Entry point
 
 ```python
 from parslbox.api import ParslBox
 
-pbx = ParslBox()                  # uses default config & DB paths
-# or:
-pbx = ParslBox(config_path="...", db_path="...")
+pbx = ParslBox()  # default config and database
+pbx = ParslBox(config_path="/abs/config.yaml", db_path="/abs/jobs.db")
 ```
 
-`ParslBox.__init__` checks (does not create) the config; if missing, raises. Run `pbx config` from the shell first, or call `parslbox.commands.config.config_setup(...)` programmatically.
+`ParslBox()` requires an existing config file and creates an ordinary database if needed. Run `pbx config` first or call `ParslBox.create_config(...)`. Both explicit paths must be absolute and select the instance's authoring database and config. Only direct submission writes those instance paths into the generated `submit.sh`. Authoring submission uses the HPC database and `remote_config`, falling back to the endpoint's existing `PBX_CONFIG_PATH` or default config. The constructor checks the database filename beside either marker and validates an HPC destination marker, not the full authoring location.
 
-`db_path` / `config_path` apply to every method including `qsub` and `sbatch` — they pick the DB that tag globs and the runnable-jobs guard resolve against, and both are baked into the generated `submit.sh`. Both must be absolute paths — a relative value is rejected, since it would resolve against the allocation's working directory inside the batch job. `PBX_DB_PATH` / `PBX_CONFIG_PATH` do the same job as defaults, but a module-level constant captures them at import, so a change to the environment mid-process is not picked up: pass the arguments if one process must target more than one DB or config. An explicit `config_path` governs custom-app resolution too, so a `ParslBox` handed a project's own config sees the apps that config declares.
+`PBX_DB_PATH` and `PBX_CONFIG_PATH` supply import-time defaults. Changing the environment later in the process does not rebind an instance. Pass explicit paths when one process targets multiple projects. An explicit `config_path` also controls custom-app resolution.
 
 ## Methods at a glance
 
 | Method | Returns | Purpose |
 |---|---|---|
-| `create_config(path, systems, apps=None, force=False)` | `dict` | Write a config.yaml — the programmatic `pbx config`. A staticmethod, for the first-time case where `ParslBox()` cannot be constructed. `apps=None` means `['python']`; `force=True` renames an existing config to `config.yaml.backup.<timestamp>` rather than deleting it. Also initializes the database (at `PBX_DB_PATH` or `~/.parslbox`, not beside the config); an existing one is kept. |
-| `available_systems()` | `List[dict]` | Every configured HPC system with `name`, `scheduler`, `cores_per_node`, `gpus_per_node`, `gpu_type`, `mpi_backend`. The names are what `config=` / `system=` take. A staticmethod — callable before a config.yaml exists. |
-| `builtin_apps()` | `List[str]` | The app identifiers that ship with ParslBox. A staticmethod — unlike `available_apps()` it needs no instance, so it works during first-time setup when no config.yaml exists. |
-| `available_apps()` | `dict` | `{'builtin': [...], 'custom': [...]}` — the identifiers `app=` accepts. `custom` is whatever this instance's config.yaml declares under `custom_apps:`. |
-| `add_jobs(paths, app, config, ...)` | `(ids, failures, msg_log)` | Register one or many jobs. `paths` is always `List[str]`. |
-| `list_jobs(status=, app=, tag=, path=, in_file=, num_nodes=, limit=)` | `List[dict]` | Job rows with optional filters (`num_nodes` is an exact match). `limit=N` keeps the first N, `limit=-N` the last N; omit for every row. |
-| `filter_jobs(status=, app=, tag=, path=, in_file=, num_nodes=, exclude_status=, exclude_app=, exclude_tag=)` | `List[int]` | Just the job IDs matching the filters (note: IDs only, not full rows) |
-| `get_job(job_id)` | `dict` | Full row for one job |
-| `get_jobs_by_ids(ids)` | `List[dict]` | Full rows for a list of IDs |
-| `update_jobs(job_ids, status=, tag=, input_file=, ngpus=, env_file=, nnodes=, node_occupancy=, ranks_per_node=, add_deps=, rm_deps=, app_args=)` | `(ids, failures, msg_log)` | Edit any of the listed fields. `app_args` mirrors CLI `--args`: it rebuilds each job's `in_file` as `<base script> <app_args>`, replacing any args already there. |
-| `remove_job(id)` / `remove_jobs(ids)` / `remove_all_jobs()` | `bool` / `int` / `int` | Delete. `remove_jobs` is all-or-nothing: a missing id raises `ValidationError` naming the gaps in range notation, and nothing is removed. `remove_job` answers `False` instead. |
-| `resource_requirements(system, job_ids=None)` | `dict` | How many nodes of `system` the jobs need. Read-only. Only Ready/Restart jobs are sized; the rest come back under `skipped`. |
-| `command_lines(system, job_ids=None)` | `dict` | Preview the MPI/srun line each job would launch with. Nothing runs; hostnames are placeholders. |
-| `qsub(config, job_name, queue, select, walltime, project=, apps=, tags=, sched_opts=, dynamic=True, respawn=, ...)` | `dict` | Build + submit a PBS batch. With `respawn=N` set, returns includes `respawn_template_file`. `dynamic=False` pins the run to the jobs matched at submit time. |
-| `sbatch(...)` | `dict` | Same as `qsub` for SLURM. Same `respawn` semantics. |
-| `qdel(jobid, grace=30)` | `dict` | Graceful PBS cancel (SIGTERM → grace → `qdel`). Returns dict with `success`, `reconciled_count`, etc. |
-| `scancel(jobid, grace=30)` | `dict` | Same for SLURM. |
-| `local_init(directory, remote_root, compute_endpoint=, transfer_local=, transfer_remote=, transfer_remote_root=, remote_config=, nested_ok=False, verify=False)` | `dict` | Create or adopt a local project. `nested_ok=False` raises if a project exists in a parent directory. `verify=True` pings the Compute endpoint and reports it under `endpoint_check`. `transfer_remote_root` overrides the collection root that the first directory push otherwise detects. |
-| `local_status(check_remote=True)` | `dict` | Which side is ahead, endpoint health. Always has `is_local_project`; the rest only when that is `True`. |
-| `local_push(force=False, with_dirs=False, apps=, tags=, wait_for_dirs=True, sync_level='checksum')` | `dict` | Send the database up. `with_dirs=True` also sends job directories over Globus Transfer — that needs `transfer_local`/`transfer_remote` in `.pbxlocal.yaml` **and** `PBX_GLOBUS_CLIENT_ID` set to a registered Globus Native App id. `tags` accepts `*` globs; a tag matching nothing is an error. Raises `ValidationError` if the remote moved and `force` is unset, if the Compute endpoint is unreachable, or if Transfer refuses. |
-| `local_pull(force=False)` | `dict` | Bring the database down. Raises `ValidationError` if the local moved and `force` is unset. |
-| `run(...)` | — | Reserved / not implemented (raises `NotImplementedError`). Use the `pbx run` CLI for in-allocation execution. |
+| `create_config(path, systems, apps=None, force=False)` | `dict` | Write a config without prompts. The staticmethod works before an instance exists. `apps=None` selects `["python"]`. It also initializes the database at `PBX_DB_PATH` or `~/.parslbox`, not beside the config. `force=True` renames an existing config to `config.yaml.backup.<timestamp>`. |
+| `available_systems()` | `List[dict]` | List system names and hardware. The staticmethod needs no config file. |
+| `builtin_apps()` | `List[str]` | List built-in app identifiers. The staticmethod needs no config file. |
+| `available_apps()` | `dict` | Return `builtin` and `custom` app identifiers from this instance's config. |
+| `add_jobs(paths, app, config, ...)` | `(ids, failures, msg_log)` | Register one or more jobs. `paths` is a list of strings. Failures are reported per path. `parent_tag` currently adds only jobs already marked `Done` at registration, not pending jobs or later completions. `app_args` appends to the resolved input, including defaults, and is ignored for inputless apps. |
+| `list_jobs(status=, app=, tag=, path=, in_file=, num_nodes=, limit=)` | `List[dict]` | Return full rows. `limit=N` keeps the first N, `limit=-N` the last N, and omission returns every row. |
+| `filter_jobs(status=, app=, tag=, path=, in_file=, num_nodes=, exclude_status=, exclude_app=, exclude_tag=)` | `List[int]` | Return matching IDs with include and exclude filters. Tag filters support `*` globs. |
+| `get_job(job_id)` | `dict` | Return one row or raise `JobNotFoundError`. |
+| `get_jobs_by_ids(ids)` | `List[dict]` | Return existing rows and silently omit missing IDs. |
+| `update_jobs(job_ids, status=, tag=, input_file=, ngpus=, env_file=, nnodes=, node_occupancy=, ranks_per_node=, add_deps=, rm_deps=, app_args=)` | `(ids, failures, msg_log)` | Change only supplied fields. `app_args` rebuilds `in_file` as `<base script> <app_args>`. |
+| `remove_job(id)` | `bool` | Delete one job and return `False` if it did not exist. |
+| `remove_jobs(ids)` | `int` | Delete many jobs atomically. A missing ID raises `ValidationError` and removes nothing. |
+| `remove_all_jobs()` | `int` | Delete every job and return the count. |
+| `resource_requirements(system, job_ids=None)` | `dict` | Estimate nodes without submitting or changing the database. Only `Ready`/`Restart` jobs are sized. |
+| `command_lines(system, job_ids=None)` | `dict` | Preview MPI/srun commands with placeholder hostnames. Nothing runs. |
+| `qsub(config, job_name, queue, select, walltime, project=, apps=, tags=, sched_opts=, dynamic=True, respawn=, push_dirs=, ...)` | `dict` | Generate and submit a PBS batch. `dynamic=False` pins the initial job set. `respawn=N` also returns `respawn_template_file`. |
+| `sbatch(...)` | `dict` | Submit through SLURM with the same shared options and respawn semantics. |
+| `qdel(jobid, grace=30)` | `dict` | Signal a PBS batch, wait `grace` seconds, then attempt the hard kill and best-effort reconciliation. |
+| `scancel(jobid, grace=30)` | `dict` | Cancel a SLURM batch with the same grace and best-effort reconciliation behavior. |
+| `local_init(directory, remote_root, compute_endpoint=, transfer_local=, transfer_remote=, transfer_remote_root=, remote_config=, nested_ok=False, verify=False)` | `dict` | Create or adopt an authoring project. `verify=True` pings a configured Compute endpoint. Construct a new instance with the returned `db_path` afterward. |
+| `local_status(check_remote=True)` | `dict` | Report local/remote drift and endpoint health without changing either database. `False` stays offline. |
+| `local_push(force=False, with_dirs=False, apps=, tags=, wait_for_dirs=True, sync_level='checksum')` | `dict` | Push the database and optionally job directories. Directory transfer needs both collection IDs and `PBX_GLOBUS_CLIENT_ID`. Refuses to overwrite remote drift unless `force=True`. |
+| `local_pull(force=False)` | `dict` | Pull the database and refuse to overwrite local drift unless `force=True`. Output files stay remote. |
+| `run(...)` | Not implemented | Raises `NotImplementedError`. Use the `pbx run` CLI inside an allocation. |
 
 ## Exceptions
 
-`ParslBoxError` (base), `ValidationError`, `JobNotFoundError`. The `local_*` methods raise `ValidationError` for every expected failure, including an unreachable Compute endpoint and a refused Globus transfer. Plus `FileNotFoundError` from `qsub`/`sbatch` when the scheduler command itself isn't on PATH. See [docs/api-details.md](docs/api-details.md) for the per-method raise contract.
+`ParslBoxError` is the API base class. `ValidationError` covers invalid arguments and expected local-project sync failures. `JobNotFoundError` covers a missing `get_job()` ID. `qsub()` and `sbatch()` report a missing scheduler executable as `ValidationError` and a scheduler non-zero exit as `success=False`. `qdel()` and `scancel()` instead return `success=False` with a stage and error for scheduler-command failures, including missing executables.
 
-## App identifiers
+The constructor can raise `ProjectFileError` or `WrongDatabaseName` directly for invalid project markers. See [docs/api-details.md](docs/api-details.md) for constructor and method-specific contracts.
 
-`lammps-kk`, `vasp`, `orca`, `python`, `julia`, `lammps`, `gromacs`, `qe` — pass these as the `app` field on `add_jobs`. Custom apps register in `config.yaml`. See [docs/apps.md](docs/apps.md).
+## Apps and execution
 
-## Self-respawn chains
+Built-in app identifiers are `lammps-kk`, `vasp`, `orca`, `python`, `julia`, `lammps`, `gromacs`, and `qe`. Custom apps register in `config.yaml`. See [docs/apps.md](docs/apps.md).
 
-`qsub(..., respawn=N)` (or `sbatch(..., respawn=N)`) enables the walltime-driven resubmit chain. `N` is the number of remaining auto-resubmissions in the chain (decremented per link; `0` = chain ends after this run; `None` = chain disabled entirely, the default). The response dict includes `respawn_template_file` (a path you can inspect/modify before the next link fires). See [docs/pbx-run-details.md](docs/pbx-run-details.md).
+`qsub(..., respawn=N)` and `sbatch(..., respawn=N)` enable walltime chain handling. The counter decreases at each link. A positive counter marks running jobs `Restart` and submits another link only when the gate passes. Zero marks them `Failed` and permits no further link. `None` disables the chain. See [docs/pbx-run-details.md](docs/pbx-run-details.md).
 
-## Local projects
+## Remote HPC projects
 
-When `db_path` has a `.pbxlocal.yaml` beside it, the instance is on a *local project*: its database stores remote paths, and `qsub`/`sbatch` push the database to a Globus Compute endpoint, submit there, and pull back. `no_local=True` submits from this machine instead; `push_dirs=True` also sends job directories over Globus Transfer.
+`local_init()` refuses both valid and invalid HPC copies. Re-running it returns `existing` only at the valid recorded authoring root and leaves project files unchanged. `local_status()` can return `is_local_project=False`, `misconfigured=True`, and `message` for marker or location validation errors before any network call.
 
-`add_jobs` follows the project's path rule automatically: paths under the project root must exist locally and are stored with the remote prefix, paths outside it must be absolute and are stored unchanged. Nothing else in the API changes. See [docs/remote-workflow.md](docs/remote-workflow.md).
+A valid `.pbxlocal.yaml` beside the authoring database makes `qsub`/`sbatch` push, submit through Globus Compute, and pull. `push_dirs=True` also sends matching directories through Globus Transfer.
 
-## Note on MCP
+A valid `.pbxremote.yaml` or no marker submits directly and requires scheduler access. An invalid destination marker refuses submission. A valid destination marker takes precedence over a stray `.pbxlocal.yaml` and reports a warning. Check `result.get("warnings", [])`, or the `ValidationError` text when validation fails.
 
-ParslBox also exposes its API over MCP (Model Context Protocol) — Claude Code and other MCP-aware agents discover the tools automatically once `.mcp.json` is wired up. No skill needed; this skill is for direct Python use.
+The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed, with no replacement argument. Python `local_*` names are unchanged and work only on the authoring copy. Remove `no_local` from existing calls and pass `push_dirs` by keyword if older code passed optional arguments positionally. No scheduler-free workstation profile was added.
 
-## When asked something specific
+Project paths under the local root must exist locally and are stored with the remote prefix. Outside paths must be absolute and are stored unchanged. See [docs/remote-workflow.md](docs/remote-workflow.md).
 
-Read [docs/api-details.md](docs/api-details.md) for method signatures and parameter semantics. For app-specific behavior read [docs/apps.md](docs/apps.md). For orchestrator/restart-chain details read [docs/pbx-run-details.md](docs/pbx-run-details.md). For local-to-remote projects read [docs/remote-workflow.md](docs/remote-workflow.md).
+## Further reading
+
+Use [docs/api-details.md](docs/api-details.md) for signatures and return shapes, [docs/apps.md](docs/apps.md) for app behavior, [docs/pbx-run-details.md](docs/pbx-run-details.md) for runtime states, and [docs/remote-workflow.md](docs/remote-workflow.md) for project setup and recovery.

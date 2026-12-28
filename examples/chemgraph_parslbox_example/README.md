@@ -1,56 +1,48 @@
-# Using ChemGraph + ParslBox MCP via Port-Forwarding on Polaris (ALCF)
+# ChemGraph with ParslBox MCP on Polaris
 
-This directory provides an example of how to use ParslBox **MCP (Model Control Protocol)** with ChemGraph using port-forwarding on **Polaris at ALCF**. The instructions below guide you through launching the MCP server and connecting ChemGraph to it.
+ChemGraph connects to the ParslBox Model Context Protocol (MCP) server through `run_cg_pbx.py`, which uses `http://127.0.0.1:9005/mcp/`.
 
 ## Prerequisites
 
-- ChemGraph and ParslBox installed. In this example, we will have ChemGraph installed in **chemgraph_env** and ParslBox installed in **parslbox_env**.
-- `OPENAI_API_KEY` set (or enter interactively when running ChemGraph)
+- ChemGraph in `chemgraph_env` and ParslBox in `parslbox_env`.
+- `OPENAI_API_KEY` set, or available through ChemGraph's interactive prompt.
+- A Polaris allocation and access to its compute node.
 
-## Step-by-Step Instructions
-
-### 1. Secure a Compute Node
-
-Request an interactive job on a Polaris compute node:
+## 1. Start an interactive allocation
 
 ```bash
 qsub -I -q debug -l select=1,walltime=60:00 -A your_account_name -l filesystems=eagle
-```
-### 2. SSH to the Compute Node
-```bash
 ssh YOUR_COMPUTE_NODE_ID
 ```
-### 3. Launch the ParslBox MCP Server
-Navigate to this directory, activate the environment and start the MCP server.
+
+## 2. Start the MCP server
+
+From the ParslBox checkout, activate its environment and install the optional dependencies:
+
 ```bash
-# Activate ParslBox environment
-conda activate parslbox_env # ParslBox environment
-pip install ".[agentic]" # Installs the MCP dependencies
-
-# Start MCP server
-python -m parslbox.mcp.mcp_server
-
-# If port 9795 is already in use, pick another:
-# python -m parslbox.mcp.mcp_server --port 8080
+conda activate parslbox_env
+pip install ".[agentic]"
+python -m parslbox.mcp.mcp_server --port 9005
 ```
-The server runs on port 9795 by default (override with `--port`). Forward whichever port you chose.
 
-### 4. Launch ChemGraph
-In another terminal session, ssh to the same compute node that the ParslBox MCP is running
+Port 9005 is required by the checked-in client. The server default is 9795. If you choose another port, pass it with `--port` and update the client URL to match.
+
+The client uses loopback. Run both processes on the same compute node, or forward the selected port before running the client on another machine.
+
+## 3. Run ChemGraph
+
+In another terminal on the same compute node:
+
 ```bash
-ssh YOUR_COMPUTE_NODE
-```
-Run ChemGraph with the example prompts available in run_mcp_parslbox.py
-```bash
-# Activate ChemGraph environment
+ssh YOUR_COMPUTE_NODE_ID
 conda activate chemgraph_env
 
-# Set proxy
 export http_proxy="proxy.alcf.anl.gov:3128"
 export https_proxy="proxy.alcf.anl.gov:3128"
 export NO_PROXY=127.0.0.1,localhost,::1
 export no_proxy=127.0.0.1,localhost,::1
 
-# Run ChemGraph. You can try different prompts in the run_cg_pbx.py
 python run_cg_pbx.py
 ```
+
+Edit `prompt` in `run_cg_pbx.py` to try different requests. The file contains examples for adding, updating, removing, and filtering jobs. Its submission prompt is commented out with a `qsub doesn't work yet` note, so this example does not establish that scheduler submission works.

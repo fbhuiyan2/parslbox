@@ -275,6 +275,28 @@ def _prepend_respawn_header(script: str) -> str:
     return f"{RESPAWN_TEMPLATE_HEADER}\n{script}"
 
 
+def _submission_jobs(db_path, apps, tags, validate_runnable):
+    """Expand tag globs and refuse empty submissions on either machine."""
+    matched_count = None
+    matched_apps: List[str] = []
+    if validate_runnable:
+        if tags:
+            from parslbox.utils.tag_match import expand_tag_patterns
+            try:
+                tags = expand_tag_patterns(db_path, list(tags))
+            except ValueError as e:
+                raise ValidationError(str(e))
+        matched_count, matched_apps = count_matching_runnable_jobs(
+            db_path, list(apps) if apps else None, list(tags) if tags else None
+        )
+        if matched_count == 0:
+            raise ValidationError(
+                "No Ready/Restart jobs match the given --apps/--tags filters. "
+                "Refusing to submit (would waste the allocation)."
+            )
+    return tags, matched_count, matched_apps
+
+
 def submit_job(
     config_name: str,
     job_name: str,
@@ -295,11 +317,76 @@ def submit_job(
     respawn: Optional[int] = None,
     validate_runnable: bool = True,
     db_path: Optional[Path] = None,
-    no_local: bool = False,
     push_dirs: bool = False,
 ) -> Dict[str, Any]:
+    """Route an authoring project through Globus; otherwise submit here."""
+    from parslbox.local.guard import SyncConflict
+    from parslbox.local.project import LocalProjectError, find_project, find_remote_project
+    from parslbox.local.transfer import TransferError
+    from parslbox.utils import path_utils
+
+    if respawn is not None and respawn < 0:
+        raise ValidationError(f"--respawn must be >= 0, got {respawn}.")
+    try:
+        db_path = path_utils.require_absolute("db_path", path_utils.DB_FILE if db_path is None else db_path)
+        config_path = path_utils.require_absolute(
+            "config_path", path_utils.PBX_CONFIG_FILE if config_path is None else config_path
+        )
+        destination = find_remote_project(db_path)
+        authoring = None if destination else find_project(db_path)
+    except (path_utils.PbxPathError, LocalProjectError) as e:
+        raise ValidationError(str(e)) from e
+
+    kwargs = dict(config_name=config_name, job_name=job_name, queue=queue, select=select,
+                  walltime=walltime, project=project, apps=list(apps) if apps else None,
+                  tags=list(tags) if tags else None, retries=retries, loglevel=loglevel,
+                  sched_opts=list(sched_opts) if sched_opts else None,
+                  scheduler_type=scheduler_type, submit_command=submit_command,
+                  dynamic=dynamic, respawn=respawn, validate_runnable=validate_runnable)
+    if authoring is not None:
+        from parslbox.local import sync
+
+        kwargs["tags"], _, _ = _submission_jobs(db_path, apps, tags, validate_runnable)
+        try:
+            return sync.submit_remote(db_path, kwargs, run_dir=run_dir, push_dirs=push_dirs)
+        except (LocalProjectError, SyncConflict, TransferError) as e:
+            raise ValidationError(str(e)) from e
+
+    warning = destination.warning if destination else None
+    try:
+        result = submit_job_here(db_path=db_path, config_path=config_path, run_dir=run_dir, **kwargs)
+    except ValidationError as e:
+        if warning:
+            raise ValidationError(f"Warning: {warning}\n{e}") from e
+        raise
+    if warning:
+        result.setdefault("warnings", []).append(warning)
+    return result
+
+
+def submit_job_here(
+    config_name: str,
+    job_name: str,
+    queue: str,
+    select: str,
+    walltime: float,
+    project: Optional[str] = None,
+    run_dir: Optional[Path] = None,
+    apps: Optional[List[str]] = None,
+    tags: Optional[List[str]] = None,
+    retries: int = 0,
+    loglevel: str = "info",
+    config_path: Optional[Path] = None,
+    sched_opts: Optional[List[str]] = None,
+    scheduler_type: str = "pbs",
+    submit_command: str = "qsub",
+    dynamic: bool = True,
+    respawn: Optional[int] = None,
+    validate_runnable: bool = True,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """
-    Core scheduler submission logic - used by both PBS (qsub) and SLURM (sbatch).
+    Render and submit a batch in the current process, without remote routing.
 
     Args:
         config_name: System configuration name
@@ -319,9 +406,6 @@ def submit_job(
         submit_command: "qsub" or "sbatch"
         db_path: Database to validate against and to bake into the generated
             script's PBX_DB_PATH export. Defaults to path_utils.DB_FILE.
-        no_local: Submit here even if the database belongs to a local project.
-        push_dirs: In a local project, also send the matching jobs' directories
-            over Globus Transfer before submitting.
         respawn: When set, generate a respawn_template.sh alongside submit.sh and
             embed --respawn N in both scripts' pbx run line so the chain
             self-perpetuates at every walltime boundary. The integer is the
@@ -356,62 +440,7 @@ def submit_job(
     except path_utils.PbxPathError as e:
         raise ValidationError(str(e))
 
-    # Tag glob expansion + runnable-jobs guard (skipped when caller has already
-    # validated, e.g. unit tests that bypass the DB).
-    matched_count = None
-    matched_apps: List[str] = []
-    if validate_runnable:
-        if tags:
-            from parslbox.utils.tag_match import expand_tag_patterns
-            try:
-                tags = expand_tag_patterns(db_path, list(tags))
-            except ValueError as e:
-                raise ValidationError(str(e))
-        matched_count, matched_apps = count_matching_runnable_jobs(
-            db_path, list(apps) if apps else None, list(tags) if tags else None
-        )
-        if matched_count == 0:
-            raise ValidationError(
-                "No Ready/Restart jobs match the given --apps/--tags filters. "
-                "Refusing to submit (would waste the allocation)."
-            )
-
-    # A local project's database holds remote paths, and the scheduler that
-    # can act on them is on the other machine. Hand the whole submission over.
-    if not no_local:
-        from parslbox.local.project import find_project, LocalProjectError
-        try:
-            local_proj = find_project(db_path)
-        except LocalProjectError as e:
-            raise ValidationError(str(e))
-        if local_proj is not None:
-            from parslbox.local import sync as local_sync
-            remote_kwargs = {
-                "config_name": config_name,
-                "job_name": job_name,
-                "queue": queue,
-                "select": select,
-                "walltime": walltime,
-                "project": project,
-                "apps": list(apps) if apps else None,
-                "tags": list(tags) if tags else None,
-                "retries": retries,
-                "loglevel": loglevel,
-                "sched_opts": list(sched_opts) if sched_opts else None,
-                "scheduler_type": scheduler_type,
-                "submit_command": submit_command,
-                "dynamic": dynamic,
-                "respawn": respawn,
-                "validate_runnable": validate_runnable,
-            }
-            from parslbox.local.guard import SyncConflict
-            try:
-                return local_sync.submit_remote(
-                    db_path, remote_kwargs, run_dir=run_dir,
-                    push_dirs=push_dirs,
-                )
-            except (LocalProjectError, SyncConflict) as e:
-                raise ValidationError(str(e))
+    tags, matched_count, matched_apps = _submission_jobs(db_path, apps, tags, validate_runnable)
 
     # Load configuration
     try:
@@ -665,7 +694,7 @@ def render_remote_result(
                     fg=typer.colors.GREEN)
         typer.secho(f"\U0001f4ca Monitor on the remote with: {monitor_cmd} {job_id}",
                     fg=typer.colors.BLUE)
-        typer.secho("\U0001f4a1 Run 'pbx local pull' to bring progress back here.",
+        typer.secho("\U0001f4a1 Run 'pbx remote pull' to bring progress back here.",
                     fg=typer.colors.CYAN)
         for_system = f" for {config_name}" if config_name else ""
         typer.secho(

@@ -1,68 +1,70 @@
 ---
 name: parslbox-cli
-description: Help with ParslBox `pbx` shell commands — adding/listing/filtering/updating/removing jobs, scheduler submission (qsub/sbatch), job cancellation (qdel/scancel), `pbx config` setup, and `pbx local` projects that run on a remote machine over Globus. Use when the user runs `pbx` in a terminal, asks how to submit/manage jobs from the CLI, or troubleshoots command/flag behavior. Do NOT use for Python `from parslbox.api import ParslBox` questions — those go to parslbox-api.
+description: Help with ParslBox `pbx` shell commands, including adding/listing/filtering/updating/removing jobs, scheduler submission (qsub/sbatch), cancellation (qdel/scancel), `pbx config` setup, and `pbx remote` projects over Globus. Use when the user runs `pbx` in a terminal, asks how to submit or manage jobs from the CLI, or troubleshoots command and flag behavior. Do NOT use for Python `from parslbox.api import ParslBox` questions, which go to parslbox-api.
 ---
 
 # ParslBox CLI (`pbx`)
 
-Authoritative reference: [docs/commands.md](docs/commands.md). Read it for any non-trivial flag, edge case, or output format question. This skill is a fast index.
+Authoritative reference: [docs/commands.md](docs/commands.md). The skill is a short index. Read the reference for non-trivial flags, edge cases, and output formats.
 
 ## Commands at a glance
 
 | Command | Purpose |
 |---|---|
-| [`pbx config`](docs/config-file.md) | Interactive config + DB setup; first-run or per-project (`pbx config .` for cwd, `pbx config /path` for any dir) |
-| `pbx add` | Register a job (or a directory tree of jobs) in the DB |
-| `pbx ls` | List jobs (one-line per job, filterable); optional positional count — `pbx ls 10`, `pbx ls -20`, `pbx ls all` |
-| `pbx info` | Detailed view of specific job IDs |
-| `pbx filter` | Filter jobs by status/app/tag (with `--exclude-status` / `--exclude-app` / `--exclude-tag` for exclusion) |
-| `pbx update` | Edit job fields (status, resources, deps, tags, in_file, args) |
-| `pbx rm` | Delete jobs from the DB |
-| `pbx qsub` | Submit a PBS batch that runs `pbx run` inside the allocation |
-| `pbx sbatch` | Same as `qsub` but for SLURM |
-| `pbx qdel` | Cancel a `pbx qsub`-submitted PBS job |
-| `pbx scancel` | Cancel a `pbx sbatch`-submitted SLURM job |
-| `pbx local` | Local-to-remote projects: `init`, `status`, `push`, `pull` (see below) |
-| `pbx run` | Internal — the orchestrator invoked by qsub/sbatch (do not run by hand unless on a login node test) |
+| [`pbx config`](docs/config-file.md) | Create or reconfigure a config and database interactively. |
+| `pbx add` | Register one job, several paths, or every subdirectory with `all` or `all:<dir>`. |
+| `pbx ls` | List jobs with filters and optional positional count. |
+| `pbx info` | Show job fields, resource requirements, or command-line previews. |
+| `pbx filter` | Print matching job IDs for shell composition. |
+| `pbx update` | Edit status, resources, dependencies, tags, input, args, or environment file. |
+| `pbx rm` | Delete jobs by ID or range. `pbx rm all` asks for confirmation. |
+| `pbx qsub` | Generate and submit a PBS batch that invokes `pbx run`. |
+| `pbx sbatch` | Generate and submit a SLURM batch. |
+| `pbx qdel` / `pbx scancel` | Cancel a ParslBox batch with a grace period and database reconciliation. |
+| `pbx remote` | Manage authoring projects with `init`, `status`, `push`, and `pull`. |
+| `pbx run` | Run the in-allocation engine, normally through a generated script. Direct use requires the allocation and its required arguments. |
 
-Use `--help` on any command to see flags.
+Use `pbx <command> --help` for its exact options.
 
-## Conventions worth knowing
+## Conventions
 
-- **Job IDs accept ranges**, passed as separate shell words — do **not** quote the whole list: `pbx update 1-5 8 14-20 --status Restart`. Same for `rm` and `info`. Quoting a single token is harmless (`pbx rm "1-5"`), but quoting a multi-token list (`"1-5 8"`) fails to parse. `add --parents` is the opposite — it is one option value, so it **must** be quoted: `--parents "1-5 8 14-20"`.
-- **Bulk add**: `pbx add all` registers every subdirectory of the cwd as a job; `pbx add all:<dir>` uses subdirectories of `<dir>`. All options in the call (app, config, resources, tag, env file) apply to every job.
-- **Tags**: `--tag` (singular) for filtering on `add`/`update`/`filter`/`ls`; `--tags` (plural, comma-separated) on `qsub`/`sbatch`/`run`. `pbx info --tag` is a *display* flag (show only the tag column), not a filter. `*` glob for partial matching (e.g., `--tag 'stage*'` matches `stage1`, `stage-prod`). Exclusion via `--exclude-tag` / `--xtag` is `pbx filter`-only.
-- **Bulk output is summarized.** `add`/`update` print IDs as compressed ranges (`Added 5000 job(s), IDs: 1-5000`), and group failures by error message rather than repeating it per job. Do not expect a comma-separated ID list to parse out of the output.
-- **`-n` always means nodes**, never a row count — `--nnodes` on `add`/`update`/`ls`/`filter`, `--nodes` on `info`. On `ls`/`filter` it filters by exact node count (`pbx ls -n 2` = only 2-node jobs).
-- **How many rows `pbx ls` prints** is a positional argument, not a flag: `pbx ls 10` (first 10), `pbx ls -20` (last 20), `pbx ls all` (everything). Bare `pbx ls` truncates to first 10 + last 10 once more than 25 jobs match. Composes with filters in any order: `pbx ls -20 -s Ready -n 2`.
-- **Status values**: `Ready`, `Submitted`, `Running`, `Done`, `Failed`, `Killed`, `Restart`, `Resubmitted`, `Warning` (case-insensitive). `Submitted`/`Resubmitted` are the *claimed* states (a run atomically flipped `Ready`→`Submitted` / `Restart`→`Resubmitted` and stamped its batch id) — normally transient; you set jobs to `Ready`/`Restart`, not to these.
-- **Self-respawn chains**: `pbx qsub --respawn N` / `pbx sbatch --respawn N` enables walltime-driven auto-resubmission. `N` is the number of remaining auto-resubmissions (decremented per link; `0` = chain ends after this run). See [docs/pbx-run-details.md](docs/pbx-run-details.md).
-- **Dynamic discovery**: `--dynamic` (default) re-queries the DB for runnable jobs on every dispatch pass, so jobs added or flipped to `Ready`/`Restart` mid-run are picked up automatically; it also lets multiple `pbx run` allocations share one DB (each atomically claims what it dispatches). `--static` claims the runnable set once up front and does not re-query.
+- **ID ranges:** pass separate shell words, as in `pbx update 1-5 8 14-20 --status Restart`. Do not quote a multi-token list. `add --parents` takes one option value, so quote it as `--parents "1-5 8 14-20"`.
+- **Parent tags:** `--parent-tag` currently adds only jobs already marked `Done` at registration. It does not wait for pending jobs with that tag or add later completions. Use explicit `--parents` IDs for pending dependencies; the CLI and MCP descriptions are broader than the implementation.
+- **Bulk add:** `pbx add all` uses subdirectories of the current directory. `pbx add all:<dir>` uses subdirectories of `<dir>`. One call applies the same app, config, resources, tag, and environment file to every job.
+- **Tags:** use singular `--tag` on `add`, `update`, `filter`, and `ls`, but plural comma-separated `--tags` on `qsub`, `sbatch`, and `run`. `pbx info --tag` selects a display field. `*` globs match part of a tag. Exclusion flags belong to `pbx filter`.
+- **Node counts:** `-n` means nodes on `add`, `update`, `ls`, and `filter`, and `--nodes` on `info`. It never means a row limit.
+- **Row limits:** `pbx ls 10` prints the first 10, `pbx ls -20` the last 20, and `pbx ls all` prints everything. Bare `pbx ls` prints the first and last 10 when more than 25 jobs match.
+- **Statuses:** valid values are `Ready`, `Submitted`, `Running`, `Done`, `Failed`, `Killed`, `Restart`, `Resubmitted`, and `Warning`. `Submitted` and `Resubmitted` are normally transient claimed states. Users normally set `Ready` or `Restart`.
+- **Dynamic discovery:** `--dynamic` is the default and re-queries for runnable jobs during dispatch. Atomic claims allow dynamic runs to share a database. `--static` claims the initial runnable set once.
+- **Respawn:** `--respawn N` enables walltime chain handling and decreases the counter at each link. A positive counter marks running jobs `Restart` and submits another link only when the gate passes. Zero marks them `Failed` and permits no further link. See [docs/pbx-run-details.md](docs/pbx-run-details.md).
 
-## Local projects (`pbx local`)
+## Local projects (`pbx remote`)
 
-A directory holding `job_database_pbx-local.db` **and** `.pbxlocal.yaml` is a *local project*: its database stores the paths jobs will have on a remote HPC machine, from the first row. `pbx add ./run_a` there stores `/lus/flare/.../proj1/run_a`. Full walkthrough: [docs/remote-workflow.md](docs/remote-workflow.md).
+A local project holds `job_database_pbx-local.db` and `.pbxlocal.yaml`. Its database stores remote HPC paths from the first row. For example, `pbx add ./run_a` in a project rooted at `/lus/flare/.../proj1` stores `/lus/flare/.../proj1/run_a`. See [docs/remote-workflow.md](docs/remote-workflow.md).
 
-- `pbx local init` — create or resume a project in the cwd. Cannot set `PBX_DB_PATH` itself; it prints the `export` line. Passing `--remote-root` makes it non-interactive.
-- `pbx local status` — which side is ahead, endpoint health, the export line. Read-only. Follows `PBX_DB_PATH`, so it works from any directory. `--local-only` skips the network.
-- `pbx local push` / `pull` — move the database. Each refuses if the side it would overwrite has changed since the last sync; there is no merge. `--force` overrides.
-- `pbx local push --with-dirs` also sends job directories over Globus Transfer. Needs `transfer_local`/`transfer_remote` in `.pbxlocal.yaml` plus `PBX_GLOBUS_CLIENT_ID`. `transfer_remote_root` (which prefix of the remote path the collection publishes as its own `/`) is **detected on the first such push** and saved — hand-set it only to override. `--apps`/`--tags` scope which directories go; `--tags` globs, and a tag matching nothing is an error.
-- `pbx qsub` / `pbx sbatch` in a local project push, submit on the remote's Globus Compute endpoint, and pull back. `--no-local` submits from here instead; `--push-dirs` also sends job directories over Globus Transfer.
-- **Paths on `pbx add`**: under the project root, must exist here and are stored with the remote prefix; outside it, must be absolute and are stored unchanged (already remote paths, not checked locally).
-- The export line names the **file**. Exporting the directory resolves to `job_database_pbx.db`, a separate empty database. Every `pbx` command refuses before creating it and prints the corrected `export` line. Only checked where a `.pbxlocal.yaml` is present; elsewhere a directory is a fine `PBX_DB_PATH`.
+- `pbx remote init` creates or resumes a project in the current directory. It prints the required `export PBX_DB_PATH=...` line. `--remote-root` enables non-interactive creation.
+- `pbx remote status` reports drift, endpoint health, and the export line without changing either copy. `--local-only` skips the network.
+- `pbx remote push` and `pull` synchronize the database from the authoring copy. Push writes or refreshes `.pbxremote.yaml` on HPC. Each refuses to overwrite a side that changed since the last sync. There is no merge. `--force` overrides the guard.
+- `pbx remote push --with-dirs` also sends job directories through Globus Transfer. It needs `transfer_local`, `transfer_remote`, and `PBX_GLOBUS_CLIENT_ID`. The first directory push detects and saves `transfer_remote_root`. `--apps` and `--tags` narrow the selection.
+- `pbx qsub` and `pbx sbatch` push, submit through Globus Compute, and pull when the selected database has a valid authoring marker. `--push-dirs` also sends matching directories.
+- A valid `.pbxremote.yaml` or no marker submits directly and needs scheduler access. An invalid destination marker refuses submission. A valid destination marker takes precedence over a stray authoring marker and emits a warning.
+- Paths under the project root must exist locally and are stored with the remote prefix. Outside paths must be absolute and are stored unchanged without a local existence check.
+- Point `PBX_DB_PATH` at the database file on either copy. For CLI commands, a directory resolves to `job_database_pbx.db`; marked project commands refuse that wrong filename and require `job_database_pbx-local.db`. Only `init` uses the current directory. Run all `pbx remote` commands on the authoring copy.
+
+The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python/MCP `local_*` names remain unchanged. No scheduler-free workstation profile was added.
 
 ## App names
 
-`lammps-kk`, `vasp`, `orca`, `python`, `julia`, `lammps`, `gromacs`, `qe`. Custom apps register in `config.yaml`. See [docs/apps.md](docs/apps.md).
+Built-ins are `lammps-kk`, `vasp`, `orca`, `python`, `julia`, `lammps`, `gromacs`, and `qe`. Custom apps register in `config.yaml`. See [docs/apps.md](docs/apps.md).
 
-## Config & DB paths
+## Config and database paths
 
-- `PBX_CONFIG_PATH`: dir or `.yml`/`.yaml` file (dir → `<dir>/config.yaml`)
-- `PBX_DB_PATH`: dir or `.db` file (dir → `<dir>/job_database_pbx.db`)
-- Both must be **absolute** paths (`~` is expanded); a relative value is a hard error
-- Defaults: `~/.parslbox/config.yaml`, `~/.parslbox/job_database_pbx.db`, runs in `~/.parslbox/runs/<timestamp>/`
-- `PBX_GLOBUS_CLIENT_ID`: Native App client id for Globus Transfer logins. Only needed for `pbx local push --with-dirs`; the database itself syncs over the Compute endpoint
+- `PBX_CONFIG_PATH` accepts a directory or `.yml`/`.yaml` file. A directory resolves to `<dir>/config.yaml`.
+- `PBX_DB_PATH` accepts a directory or `.db` file. CLI directory resolution appends `job_database_pbx.db`. Marked projects refuse that wrong filename and require the explicit `job_database_pbx-local.db` path. Only MCP `use_database` resolves a marked directory directly to `job_database_pbx-local.db`.
+- Both paths must be absolute. `~` is expanded and relative paths are errors.
+- Defaults are `~/.parslbox/config.yaml`, `~/.parslbox/job_database_pbx.db`, and `~/.parslbox/runs/<timestamp>/` for runs.
+- `PBX_GLOBUS_CLIENT_ID` is needed only for directory transfers, not database sync over Compute.
 
-## When asked something specific
+## Further reading
 
-Read [docs/commands.md](docs/commands.md) for the exact command. For app-specific behavior (e.g., LAMMPS rank policy, Python status reporting) read [docs/apps.md](docs/apps.md). For `pbx run` runtime details / restart chain semantics read [docs/pbx-run-details.md](docs/pbx-run-details.md). For local-to-remote projects read [docs/remote-workflow.md](docs/remote-workflow.md).
+Read [docs/commands.md](docs/commands.md) for exact commands, [docs/config-file.md](docs/config-file.md) for configuration, [docs/apps.md](docs/apps.md) for app behavior, [docs/pbx-run-details.md](docs/pbx-run-details.md) for runtime states, and [docs/remote-workflow.md](docs/remote-workflow.md) for remote projects.

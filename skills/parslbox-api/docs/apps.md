@@ -1,60 +1,63 @@
-# ParslBox Applications
+# ParslBox applications
 
-ParslBox ships with built-in support for a small set of HPC apps, and lets you register custom ones via `config.yaml`.
+ParslBox ships eight built-in apps and loads custom apps from `config.yaml`.
 
-## Built-in Apps
+## Built-in apps
 
-| App | Identifier | MPI | Input Required | Default Input | Success Check |
+| App | Identifier | MPI | Input required | Default input | Success check |
 |---|---|---|---|---|---|
-| **LAMMPS (Kokkos)** | `lammps-kk` | Yes | Yes | `in.lammps` | "Total wall time:" in `log.lammps` |
-| **VASP** | `vasp` | Yes | No | — | Auto-selects `vasp_gpu` or `vasp_std` based on system |
-| **ORCA** | `orca` | Internal (bundled OpenMPI) | Yes | `input.inp` | `****ORCA TERMINATED NORMALLY****` in any `.out` file |
-| **Python** | `python` | Yes (1 rank/node default) | Yes | — | Reads `PBX_JOB_STATUS_REPORT` via `report_status()` |
-| **Julia** | `julia` | Yes (1 rank/node default) | Yes | — | Reads `PBX_JOB_STATUS_REPORT` |
-| **LAMMPS (plain)** | `lammps` | Yes | Yes | `in.lammps` | "Total wall time:" in `log.lammps` |
-| **GROMACS** | `gromacs` | Yes | Yes | `topol.tpr` | Last `mdrun` segment of `<name>.log` has "Finished mdrun" and no time-limit or signal stop |
-| **Quantum ESPRESSO** | `qe` | Yes | Yes | — | "JOB DONE." in `<input>.out` and no stopped-early line |
+| LAMMPS (Kokkos) | `lammps-kk` | Yes | Yes | `in.lammps` | `Total wall time:` in `log.lammps` |
+| LAMMPS (plain) | `lammps` | Yes | Yes | `in.lammps` | `Total wall time:` in `log.lammps` |
+| VASP | `vasp` | Yes | No | None | No execution error |
+| ORCA | `orca` | Internal OpenMPI | Yes | `input.inp` | `****ORCA TERMINATED NORMALLY****` in any `.out` file |
+| Python | `python` | Yes, 1 rank/node by default | Yes | None | `PBX_JOB_STATUS_REPORT` |
+| Julia | `julia` | Yes, 1 rank/node by default | Yes | None | `PBX_JOB_STATUS_REPORT` |
+| GROMACS | `gromacs` | Yes | Yes | `topol.tpr` | Final `mdrun` segment finished without a time-limit or signal stop, and no execution error |
+| Quantum ESPRESSO | `qe` | Yes | Yes | None | `JOB DONE.` without a recognized stopped-early line, and no execution error |
 
-### App-specific notes
+## App-specific behavior
 
-**ORCA** manages its own MPI parallelism via a bundled OpenMPI — pbx does **not** wrap it with `mpirun`. Instead, pbx generates a `.nodes` file and passes `--host` to ORCA's internal launcher. Parallelism is controlled by `%pal nprocs N end` in the ORCA input file. Ensure ORCA's directory is first on `PATH` so its bundled `mpirun` takes priority over the system MPI.
+**ORCA** manages parallelism through its bundled OpenMPI. pbx does not wrap it in `mpirun`. It writes a `.nodes` file and passes `--host` to ORCA. Set `%pal nprocs N end` in the input and put ORCA's directory first on `PATH` so its bundled MPI is selected. Most `mpi:` settings do not affect this launch path. `use_short_hostnames` controls the hostnames written to the nodes file and host argument.
 
-**Python / Julia** scripts are launched via `mpiexec`/`srun` with 1 rank per node by default — they run constrained to the assigned nodes whether or not they use `mpi4py`/`MPI.jl`. Scripts that want to launch nested MPI subprocesses can read the prepared MPI command from the `PBX_MPI_PREFIX` environment variable that pbx exports into their environment.
+**Python and Julia** launch through `mpiexec` or `srun` with one rank per node by default. The scripts remain constrained to their assigned nodes whether or not they use `mpi4py` or `MPI.jl`. Both apps export `PBX_MPI_PREFIX` for scripts that launch nested MPI subprocesses.
 
-**VASP** auto-detects whether to run `vasp_gpu` or `vasp_std` based on the system's GPU configuration. No `--input` flag needed.
+**VASP** reads `INCAR`, `POSCAR`, `POTCAR`, and `KPOINTS` from the job directory, so no `--input` value is needed. If `executable_path` is empty, it selects `vasp_gpu` when GPUs are assigned and `vasp_std` otherwise. Its success check reports `Failed` on an execution error and `Done` otherwise. It does not inspect `OUTCAR`.
 
-**LAMMPS (Kokkos)** is `lammps-kk`; plain LAMMPS is `lammps` (below). The default rank-per-node policy is 1 rank per GPU. Override with `--ranks-per-node/-rpn` if your input benefits from a different ratio — in either direction. More ranks than GPUs makes them share, round-robin, with the ranks on a GPU sharing its CPU cores. Fewer ranks than GPUs gives each rank a contiguous block of GPUs, but note that Kokkos binds **one GPU per MPI rank** (`-k on g N` is GPUs per *node*, and it selects `local_rank % N`), so the surplus GPUs in a block go unused — 1 rank per GPU is the only way to drive them all. pbx warns when ranks outnumber GPUs, and when the GPU count does not divide evenly into the rank count, since unequal blocks cannot be described by a single `-k on g N`. `ranks_per_node` is capped at `pbx add` time by the node's usable core count; `pbx update` does not re-check it.
+**LAMMPS (Kokkos)** uses identifier `lammps-kk`. The default is one rank per GPU. `--ranks-per-node/-rpn` overrides that ratio. Kokkos binds one GPU per MPI rank, and `-k on g N` expresses GPUs per node rather than additional devices per rank. Use one rank per GPU to drive every assigned GPU. Sharing and multi-GPU block assignments do not give a rank multiple Kokkos devices. pbx warns when ranks outnumber GPUs and when GPU blocks are uneven. `ranks_per_node` is capped by usable cores at `pbx add`; `pbx update` does not repeat that cap.
 
-**LAMMPS (plain)** is LAMMPS without Kokkos. CPU jobs run `lmp -in <input>`; a job that holds GPUs runs the GPU package, `lmp -sf gpu -pk gpu N -in <input>`, with `N` the GPUs each rank can see (1 under srun `map_gpu` or a per-rank wrapper script). That needs a LAMMPS built with the GPU package. On a GPU system a job gets all GPUs unless `--nocc` is given (`--ngpus 0` alone still auto-assigns them), so add `--nocc 1.0` to run on CPUs; use `lammps-kk` for a Kokkos build. `OMP_NUM_THREADS` is set to 1 after `environment_setup` runs, so it cannot be changed there. Restart is not supported. Rank defaults and sharing work as for `lammps-kk`. Success needs `log.lammps`, so a `log` command in the input that moves the log makes the job Failed.
+**LAMMPS (plain)** uses identifier `lammps` and runs without Kokkos. CPU jobs run `lmp -in <input>`. GPU jobs use the GPU package with `lmp -sf gpu -pk gpu N -in <input>`. In `-pk gpu N`, `N` is the number of GPUs visible per rank, computed by `gpus_visible_per_rank`: one for srun `map_gpu` or a per-rank wrapper, the per-rank share for `mask_gpu`, or every GPU on the node when nothing isolates them. The GPU package requires a LAMMPS build with that package.
 
-**GROMACS** runs `gmx_mpi mdrun -deffnm <name> -s <name>.tpr -cpi <name>.cpt -ntomp T [-nb gpu]` on a prebuilt `.tpr`; pbx does not run `gmx grompp`. Pass extra `mdrun` flags with `--app-args`, but not `-deffnm`, `-s` or `-cpi`, which pbx sets, nor `-noappend` or `-g`, which rename the log the success check reads. `-ntomp` is the cores the job holds per node divided by ranks per node. That is exact for GPU jobs and for CPU jobs on whole nodes; a CPU job at `--nocc` below 1 is assumed to hold the whole node, so it gets too many threads (e.g. `--nocc 0.5` with default ranks gives 2× oversubscription) and should pass `-ntomp` itself. `-nb gpu` is added for jobs with GPUs; a `-ntomp` or `-nb` in `--app-args` replaces them. `-cpi` starts from step 0 when no checkpoint exists, so a restart (`pbx update --status Restart`, or `--respawn`) re-runs the same command and resumes. A run stopped by `-maxh` or a signal prints "Finished mdrun" too, so it is marked **Failed**, not Done, and so is any non-zero exit. A thread-MPI `gmx` executable with more than one rank is refused at launch (the job fails with the reason in `pbx_job_<id>.err`), since it would start several independent simulations; point `executable_path` at `gmx_mpi`.
+On a GPU system, omitting `--nocc` can assign all GPUs even when `--ngpus 0` is given. Set `--nocc 1.0` for a CPU-only job. `OMP_NUM_THREADS=1` is applied after `environment_setup`, so setting it there has no effect. Restart is not implemented. Success requires `log.lammps`, so moving the log with an input `log` command causes `Failed`. Execution errors are ignored when the success marker is present.
 
-**Quantum ESPRESSO** (only `pw.x`; `ph.x` and the other QE programs are not covered) runs `pw.x -in <input> > <input>.out` (the input's extension replaced by `.out`); the input file is required and `-nk`-style flags go in `--app-args`. `pw.x` prints "JOB DONE." even when SCF did not converge or a time limit stopped it, and exits 0 by default, so the success check also rejects "convergence NOT achieved", "Maximum CPU time exceeded" and "Program stopped by user request". Ion-relaxation non-convergence is not detected. `OMP_NUM_THREADS` is set to 1 after `environment_setup` runs, so hybrid MPI+OpenMP runs cannot be set up here. A non-zero exit is Failed. Restart is not supported.
+**GROMACS** runs `gmx_mpi mdrun` on a prebuilt `.tpr`; pbx does not run `gmx grompp`. The command sets `-deffnm`, `-s`, and `-cpi`. Do not override those flags, `-noappend`, or `-g` through `--args`, because the success check depends on the resulting log name. Extra `mdrun` flags are allowed.
 
-These three apps were written from the programs' documentation and source and have not yet been run on an HPC system; flags that pbx does not fix can be adjusted through `--app-args`.
+The default `-ntomp` is calculated from a nominal core share and ranks per node. It is not guaranteed to match every rank's exact allotment when GPU/rank blocks are uneven. CPU jobs are assumed to hold the whole node because occupancy is not passed to the app, so pass `-ntomp` through `--args` when `--nocc` is below 1 or the nominal share is unsuitable. GPU jobs receive `-nb gpu` unless `-nb` is supplied. A user-supplied `-ntomp` or `-nb` replaces the default.
 
----
+Every launch passes `-cpi <name>.cpt`. GROMACS starts from step 0 when no checkpoint exists, and `restart()` returns an empty patch so a `Restart` job re-runs the same command and can resume. A non-zero exit is `Failed`. A run stopped by `-maxh` or a signal is also `Failed` even if the log contains `Finished mdrun`. The launch safeguard refuses multiple ranks only when the executable's basename is exactly `gmx`, because that build can ignore the launcher and start independent simulations. It does not detect every thread-MPI build or other executable names. Point `executable_path` at `gmx_mpi` or use one rank.
 
-## Script-Driven Status Reporting
+**Quantum ESPRESSO** covers only `pw.x`, not `ph.x` or other QE programs. It runs `pw.x -in <input> > <output>.out`, replacing the input extension with `.out`. Input is required. Put flags such as `-nk` in `--args`.
 
-Python and Julia jobs must explicitly report success or failure so pbx can mark the job's final status. If the report file is missing after execution, the job is marked **Failed**.
+`pw.x` can print `JOB DONE.` and exit zero after SCF non-convergence or a time limit. The success check therefore also rejects `convergence NOT achieved`, `Maximum CPU time exceeded`, and `Program stopped by user request`. Ion-relaxation non-convergence is not detected. A non-zero exit is `Failed`. `OMP_NUM_THREADS=1` is applied after `environment_setup`, which prevents configuring hybrid MPI+OpenMP runs there. Restart is not implemented.
 
-The reporting protocol is a tiny file named `PBX_JOB_STATUS_REPORT` in the job directory, containing either `Done` or `Failed`.
+The command and status-check descriptions above are derived from the checked-in source and unit tests. Site behavior remains unverified. Those tests do not show that plain LAMMPS, GROMACS, or QE has run on an HPC system or that its flags suit a target installation. Check program documentation and adjust unfixed flags through `--args`.
+
+## Script-driven status reporting
+
+Python and Julia scripts must report the final status. A missing report file after execution marks the job `Failed`. The report is `PBX_JOB_STATUS_REPORT` in the job directory and contains `Done` or `Failed`. pbx deletes it after reading.
 
 ### Python
 
 ```python
 from parslbox.apps.utils import report_status
 
-# ... do work ...
-
+# Do work, then report the outcome.
 if success:
     report_status("done")
 else:
     report_status("failed")
 ```
 
-`report_status()` accepts `"done"` or `"failed"` (case-insensitive) and raises `ValueError` for anything else.
+`report_status()` accepts `done` or `failed`, case-insensitively, and raises `ValueError` for other values.
 
 ### Julia
 
@@ -64,72 +67,76 @@ open("PBX_JOB_STATUS_REPORT", "w") do f
 end
 ```
 
-### MPI from inside Python / Julia scripts
+### Nested MPI from Python or Julia
 
-Both apps export `PBX_MPI_PREFIX` into the job's environment so scripts can launch MPI subprocesses with the same binding pbx would have used:
+Use the exported launch prefix to retain pbx's resource binding:
 
 ```python
-import os, subprocess
+import os
+import subprocess
+
 mpi = os.environ.get("PBX_MPI_PREFIX", "")
 subprocess.run(f"{mpi} ./my_mpi_binary input.dat", shell=True, check=True)
 ```
 
----
+## Custom apps
 
-## Custom Apps
-
-Custom apps can be registered via `config.yaml` without modifying ParslBox source code. Two blocks are needed in the YAML — registration and per-system configuration:
+Registration and per-system configuration are separate YAML blocks:
 
 ```yaml
-# 1) Tell pbx where to import the class from
 custom_apps:
   my_app:
     module: "/path/to/my_app.py"
     class: "MyAppClass"
 
-# 2) Per-system executable + environment setup (one entry per system you'll run on)
 my_app:
   polaris:
     executable_path: "/path/to/exe"
     environment_setup: |
+      module purge
+      module reset
       module load my_module
   aurora-tile:
     executable_path: "/path/to/exe-aurora"
     environment_setup: |
+      module purge
+      module reset
       module load other_module
 ```
 
-Once registered, the app is usable just like a built-in: `pbx add /path/to/job --app my_app --config polaris ...`.
+After registration, use `pbx add /path/to/job --app my_app --config polaris`.
 
-### Writing the class
+### Write the class
 
-Inherit from `AppBase` (`parslbox/apps/appbase.py`) and provide at minimum:
+Inherit from `AppBase` in `parslbox/apps/appbase.py` and provide:
 
-| Attribute / method | Purpose |
+| Attribute or method | Purpose |
 |---|---|
-| `INPUT_REQUIRED: bool` | Whether `--input/-i` is mandatory at `pbx add` time |
-| `DFLT_INPUT: str \| None` | Default input filename if user omits `--input` |
-| `get_command_template(**kwargs) -> str` | The shell command to run; pbx substitutes resource placeholders |
+| `INPUT_REQUIRED: bool` | Whether `--input/-i` is mandatory at registration. |
+| `DFLT_INPUT: str \| None` | Default input when `--input` is omitted. |
+| `get_command_template(**kwargs) -> str` | Construct the shell command. |
 
-Optional overrides:
+Optional overrides include:
 
-| Method | When to override |
+| Method or attribute | Purpose |
 |---|---|
-| `get_default_ranks_per_node(ngpus, num_nodes, system_config)` | Custom rank policy (LAMMPS uses 1/GPU; Python uses 1/node) |
-| `get_additional_setup(**kwargs)` | Extra env vars or shell setup before the command |
-| `preprocess(job_id, job_path, db_path, app_config, config_name)` | One-time setup (file copies, validation) before submission |
-| `check_success(job_id, job_path, db_path, error_message)` | Custom success determination beyond status file / exit code |
-| `postprocess(job_id, job_path, db_path)` | Cleanup or analysis after the job finishes |
-| `restart(job_dict) -> dict \| None` | Resume a `Restart`-status job. Base raises `NotImplementedError`; override to patch `in_file`/`env_file`/`tag` and re-run, return `None`/`{}` to re-run as-is, or leave unimplemented to mark the job `Failed`. See [`pbx-run-details.md`](pbx-run-details.md). |
-| `min_remaining_walltime(job_dict) -> int` | Minimum remaining batch walltime (seconds) required to dispatch a fresh job; default `0` (no gate). |
-| `RUN_HOOKS_ON_COMPUTE: bool` | When `True`, `preprocess`/`postprocess` run on the assigned compute node via a subprocess wrapped with the resource launcher, instead of in-process in `pbx run` on the head node. Default `False`. Does not affect `restart()`. |
+| `get_default_ranks_per_node(...)` | Change the default rank policy. |
+| `get_additional_setup(**kwargs)` | Add environment or shell setup before the command. |
+| `preprocess(...)` | Prepare files or validate input before execution. |
+| `check_success(...)` | Determine final status. |
+| `postprocess(...)` | Clean up or analyze output after success. |
+| `restart(job_dict)` | Handle a `Restart` job. See the contract below. |
+| `min_remaining_walltime(job_dict) -> int` | Set a remaining-walltime floor for dispatch in seconds. Default `0` disables the gate. |
+| `RUN_HOOKS_ON_COMPUTE: bool` | Run `preprocess` and `postprocess` on the assigned compute node instead of in the head-node orchestrator. Default `False`. Does not change `restart()`. |
 
-Set `RUN_HOOKS_ON_COMPUTE = True` when your hooks do non-trivial work (file staging on node-local scratch, NumPy/HDF5 post-analysis, anything that imports the heavy modules the job uses). The app class is re-instantiated on the compute node, so its `__init__` must be side-effect-free. The hook's return value (the status string from `postprocess`) is communicated back via a `PBX_HOOK_RETURN` file in the job directory, mirroring the `PBX_JOB_STATUS_REPORT` pattern.
+A `restart()` result may patch only `in_file`, `env_file`, and `tag`. Other non-resource keys are logged and dropped. Resource fields (`ngpus`, `num_nodes`, `node_occupancy`, `ranks_per_node`, `mpi_opts`) are forbidden because resources are assigned before the hook runs and mark the job `Failed`. Returning `None` or `{}` re-runs unchanged. The base implementation raises `NotImplementedError`, which also marks the job `Failed`. `preprocess()` runs after either a successful patched or unmodified restart.
 
-See `parslbox/apps/EXAMPLE_NEW_APP.py` (from the repo root) for full templates.
+The walltime floor applies to both `Ready` and `Restart` jobs before `restart()` is called. A job below the floor stays in its current state for a later run. `LammpsKkRestart` sets a 3600-second floor.
 
-### Where custom apps live
+Set `RUN_HOOKS_ON_COMPUTE = True` when hooks need node-local files or heavy job dependencies. The app is instantiated again on the compute node, so `__init__` must be side-effect-free. Hook arguments and return values pass through temporary JSON and `PBX_HOOK_RETURN` files in the job directory.
 
-You can either:
-- Point `module:` at any absolute path on disk (handy for one-off scripts).
-- Drop your class file into `parslbox/apps/custom_apps/` and reference it by relative module name. This directory is preserved across pbx upgrades.
+See [`parslbox/apps/EXAMPLE_NEW_APP.py`](https://github.com/fbhuiyan2/parslbox/blob/develop/parslbox/apps/EXAMPLE_NEW_APP.py) and the [included custom apps](https://github.com/fbhuiyan2/parslbox/blob/develop/parslbox/apps/custom_apps/README.md) for complete examples.
+
+### Module paths
+
+`module:` accepts an absolute file path, `~`, a path relative to the config directory, or an installed Python module name. Built-in names take precedence, and a conflicting custom app is not loaded. Custom classes must inherit `AppBase` and define the required attributes and method above.

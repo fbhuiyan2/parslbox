@@ -223,6 +223,17 @@ def client(project: LocalProject):
     return tc
 
 
+def reject_project_root_transfer(project: LocalProject, local_dirs: Iterable[Path]) -> None:
+    root = project.local_root.resolve()
+    for directory in local_dirs:
+        source = Path(directory).resolve()
+        if source == root or source in root.parents:
+            raise TransferError(
+                f"Cannot recursively transfer {directory}: it contains the ParslBox "
+                "project database and metadata. Select job subdirectories instead."
+            )
+
+
 def push_directories(
     project: LocalProject,
     local_dirs: Iterable[Path],
@@ -248,6 +259,7 @@ def push_directories(
 
     check_sync_level(sync_level)
     local_dirs = [Path(d) for d in local_dirs]
+    reject_project_root_transfer(project, local_dirs)
     if not local_dirs:
         return {"submitted": False, "reason": "nothing to transfer",
                 "count": 0, "task_ids": []}

@@ -1,4 +1,4 @@
-"""`pbx local` -- author jobs here, run them on a remote machine.
+"""`pbx remote` -- author jobs here, run them on a remote machine.
 
 Presentation only. Everything this module prints comes from parslbox.local.
 """
@@ -70,7 +70,10 @@ def init_cmd(
 ):
     """Create or resume a local project in the current directory."""
     cwd = Path.cwd()
-    state = project_mod.inspect_directory(cwd)
+    try:
+        state = project_mod.inspect_directory(cwd)
+    except LocalProjectError as e:
+        _fail(str(e))
 
     # Resuming an existing project: no prompts, no changes.
     if state["yaml_exists"]:
@@ -125,7 +128,7 @@ def init_cmd(
         "Jobs you add here are stored with the paths they will have on the "
         "remote machine, so nothing is rewritten later. You keep working in "
         "this directory; [bold]pbx qsub[/bold] sends the work over.",
-        title="[bold cyan]pbx local init[/bold cyan]", border_style="cyan",
+        title="[bold cyan]pbx remote init[/bold cyan]", border_style="cyan",
     ))
 
     # Naming the remote root on the command line means this is a script, not
@@ -251,12 +254,6 @@ def status_cmd(
                      f"rooted at {root}" if root
                      else "root not detected yet (first --with-dirs push finds it)"))
     console.print(_rows(rows))
-
-    if report.get("moved"):
-        typer.secho(
-            f"\n⚠  This project was created at {report['recorded_local_root']} "
-            f"and has been moved here. Paths translate from the current "
-            f"location.", fg=typer.colors.YELLOW)
 
     last = report.get("last_sync")
     lines = []

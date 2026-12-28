@@ -188,7 +188,7 @@ class TestSubmitJobResultDict:
                 config_name="aurora-tile", job_name="t", queue="prod",
                 select="4", walltime=60, project="proj", run_dir=tmp_path,
                 scheduler_type="pbs", submit_command="qsub",
-                db_path=db_path, no_local=True,
+                db_path=db_path,
             )
 
     def test_summary_present_for_every_matched_app(self, db_with_apps, tmp_path):
@@ -241,7 +241,6 @@ def qsub_runner(db_with_apps, tmp_path):
 QSUB_ARGS = [
     "--config", "aurora-tile", "--job-name", "t", "--queue", "prod",
     "--select", "4", "--walltime", "60", "--project", "proj",
-    "--no-local",
 ]
 
 

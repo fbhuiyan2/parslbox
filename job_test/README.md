@@ -1,65 +1,60 @@
-# `job_test/` — quick test-drive kit for pbx
+# `job_test/` smoke-test kit
 
-This directory holds tiny throwaway workloads for exercising a fresh pbx install end-to-end. Use it to verify that your `pbx config`, MPI setup, and scheduler wiring all work — before you invest time preparing real jobs.
-
-Everything here is intentionally minimal (seconds to run, no scientific meaning). If you want realistic orchestrations, see [`../examples/`](../examples/) instead.
+Small workloads check a fresh ParslBox installation, MPI setup, and scheduler wiring before real job preparation. The Python affinity test is the quickest check. LAMMPS and VASP cases additionally need their applications and input files configured.
 
 ## Quick start
 
-From this directory:
+Run from this directory so the generator can find its accompanying scripts. This example targets Polaris; replace the settings for your system:
 
 ```bash
-# Generate 3 Python jobs that print per-rank CPU/GPU affinity, then submit them
-python create_test_jobs.py <config_name> --python hello_affinity.py 3 --tag firstrun
+CONFIG_NAME="polaris"
+QUEUE="prod"
+SELECT="2:ncpus=64:ngpus=4"
+PROJECT="myproject"
 
-pbx ls -t firstrun                                     # confirm 3 jobs got registered
-pbx qsub -c <config_name> -N firstrun -q <queue> --select 1 -T 15 -A <project> -t firstrun
+python create_test_jobs.py "$CONFIG_NAME" --python hello_affinity.py 3 --tag firstrun
+pbx ls -t firstrun
+pbx qsub -c "$CONFIG_NAME" -N firstrun -q "$QUEUE" \
+  --select "$SELECT" -T 15 -A "$PROJECT" -t firstrun
 ```
 
-The generated jobs land under `job_test/tests/python/` (self-contained; delete when done). Each job's `.out` file should contain a line like `Hello from host x4009c1s7b0n0: GPU ID(s): 0, CPU affinity: 26 CPUs available to this process` — that confirms binding is working.
+The generator writes `tests/python/` relative to the current directory and varies GPU shapes across single-GPU, multi-GPU, and one- or two-node jobs. One node does not fit every generated shape. This two-node Polaris example accommodates the largest shape; adjust it for your system and queue. Each job's `.out` file should include its hostname, visible GPU IDs, and CPU affinity. `hello_affinity.py` reports `Done` through `report_status("done")`.
+
+`--project/-A` is optional when the site does not require an account. The other submission flags shown above are required. For SLURM, use a partition for `QUEUE` and a node count such as `SELECT="2"`.
 
 ## Contents
 
 ### `create_test_jobs.py`
 
-Auto-generates a batch of test jobs and registers them with pbx. Supports LAMMPS, Python, Julia, and VASP with varied resource requests and dependency patterns. Run `python create_test_jobs.py --help` for the full flag list; the docstring at the top of the file also has a usage summary and concrete examples.
+Register generated LAMMPS, Python, Julia, or VASP jobs with varied resources and parent dependencies. Run `python create_test_jobs.py --help` for all flags and examples.
 
-Notes:
-- LAMMPS jobs need a working LAMMPS install on the target system — the script derives the friction example path from your `config.yaml`'s `executable_path`. Override with `--lmp-exm-dir` if auto-detection misses.
-- Python/Julia jobs use the accompanying `*_env.sh` for their environment (must exist alongside the `.py` / `.jl` script — hence the "run from this directory" note above).
-- VASP jobs use the input files in `vasp_original_files/`.
-- Jobs are created under `tests/<app>/<job_name>/` (relative to CWD).
+- `--lammps N` copies the LAMMPS `friction` example. The script derives its location from `lammps-kk`'s `executable_path`; use `--lmp-exm-dir` when auto-detection fails.
+- `--python SCRIPT N` and `--julia SCRIPT N` use the accompanying environment scripts. Run from this directory so those files resolve.
+- `--vasp N` copies the minimal inputs in `vasp_original_files/`.
+- Generated jobs live under `tests/<app>/<job_name>/` relative to the current directory.
 
-### `hello_affinity.py` + `hello_affinity_env.sh`
+### Affinity scripts
 
-A ~30-line Python script that sleeps 5s, then prints its hostname, `CUDA_VISIBLE_DEVICES` / `ZE_AFFINITY_MASK`, and `sched_getaffinity` (CPU cores this rank can run on). Uses `report_status("done")` at the end so the `python` app marks the job Done. Drop-in `--input` target for `pbx add --app python`.
-
-### `hello_affinity_julia.jl` + `hello_affinity_julia_env.sh`
-
-Same idea, in Julia. Drop-in `--input` target for `pbx add --app julia`.
+`hello_affinity.py` and `hello_affinity_julia.jl` print hostname, GPU visibility, and CPU affinity. Their `*_env.sh` files provide the job environment. Both are suitable as `--input` targets for the corresponding `python` or `julia` app.
 
 ### `vasp_original_files/`
 
-Minimal VASP input set (`INCAR`, `KPOINTS`, `POSCAR`, `POTCAR`) used by `create_test_jobs.py --vasp N` to seed each generated VASP job directory. Do not use for real DFT work — it's a smoke test.
+Contains `INCAR`, `KPOINTS`, `POSCAR`, and `POTCAR` for smoke tests only. Do not use this input set for production DFT work.
 
 ### `test_dynamic_jobs/`
 
-Exercises the `--dynamic` job-discovery flow of `pbx run`:
+`test_dynamic_orchestrator.py` creates spawner jobs. Each spawner adds five `hello_affinity.py` children through the Python API while running. Use `--ngpus` or `--nocc` to choose its resources, and see `--help` for `--njobs` and `--tag`.
 
-- `spawner.py` — a Python job that prints affinity info, then dynamically adds 5 `hello_affinity.py` children to the DB via the `ParslBox` API while it runs.
-- `test_dynamic_orchestrator.py` — creates N spawner jobs (configurable GPUs / node-occupancy). Run its `--help` for details.
-- `spawner_env.sh`, `hello_affinity.py` — support files.
+Every child requests one GPU and is hardcoded to the tag `dynamic_test`, even when a custom `--tag` is used for parents. Submission filters must not exclude those children, and the allocation must have GPU capacity for them. A custom parent tag does not propagate to the children.
 
-Only under `pbx run --dynamic` (the default) will the children get picked up in the same run — with `--static` the run session exits after the spawners complete and the children stay `Ready` for the next run.
+With dynamic submission, the default, the same run can discover the children when its filters include them. With `--static`, the initial claim excludes them and they remain `Ready` for a later run.
 
 ## Cleanup
 
-`create_test_jobs.py` writes into `job_test/tests/` (never touches the source files). Delete that subdirectory when you're done to reset. To also drop the registered jobs from the pbx DB:
+Remove only the test registrations, then remove generated files when they are no longer needed:
 
 ```bash
-# Remove only the jobs tagged 'firstrun' (or whatever --tag you used):
 pbx rm $(pbx filter -t firstrun)
-
-# Or nuke every job in the DB (destructive — also removes non-test jobs):
-pbx rm all
 ```
+
+`pbx rm all` deletes every job in the selected database, including non-test jobs. It asks for confirmation.

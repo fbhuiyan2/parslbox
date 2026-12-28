@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+#### Remote HPC projects
+- **Breaking: `pbx local` is now `pbx remote`**, with no alias. `--no-local` and the Python/MCP `no_local` argument were removed without a replacement. The `local_*` API and MCP names are unchanged.
+- Successful pushes create or refresh `.pbxremote.yaml` beside the HPC database. Submission uses Globus for the authoring copy, calls the scheduler directly for the validated HPC copy or an unmarked database, and stops on an invalid destination marker. Upgrade ParslBox on both the authoring machine and the HPC endpoint.
+
 #### `pbx run --flush-interval` is inactive
 - The timer-based periodic flush was redundant: the unconditional flush before each dispatch pass already bounds buffer residency to one iteration, and nothing between the two produces buffer entries. The block is commented out rather than deleted in case a conditional flush is introduced later. The flag remains accepted but has no effect, and is no longer documented.
 

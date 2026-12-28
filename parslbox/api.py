@@ -35,7 +35,7 @@ from parslbox.commands.qsub import submit_to_scheduler
 from parslbox.commands.sbatch import submit_to_slurm
 from parslbox.commands.helpers.qsub_cmd_helpers import parse_walltime
 from parslbox.commands.helpers.cancel_helpers import cancel_pbs_job, cancel_slurm_job
-from parslbox.local.project import check_db_name
+from parslbox.local.project import check_db_name, find_remote_project
 import parsl
 
 
@@ -111,6 +111,7 @@ class ParslBox:
         # A local project's database is the -local one; creating the ordinary
         # one beside it would silently start an unrelated, empty project.
         check_db_name(self.db_path)
+        find_remote_project(self.db_path)
 
         # Initialize database (creates if doesn't exist, keeps if exists)
         database.initialize_database(self.db_path)
@@ -681,7 +682,6 @@ class ParslBox:
         sched_opts: Optional[List[str]] = None,
         dynamic: bool = True,
         respawn: Optional[int] = None,
-        no_local: bool = False,
         push_dirs: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -707,9 +707,6 @@ class ParslBox:
                 next link. The integer is the number of remaining auto-resubmissions
                 in the chain (decremented per link; 0 = no resubmit, chain ends).
                 Pass None (default) to disable the chain entirely.
-            no_local: Submit from this machine even when the database belongs
-                to a local project. By default a local project's submission is
-                pushed to the remote machine and run there.
             push_dirs: In a local project, also send the matching jobs'
                 directories over Globus Transfer before submitting.
 
@@ -742,7 +739,6 @@ class ParslBox:
                 dynamic=dynamic,
                 respawn=respawn,
                 db_path=self.db_path,
-                no_local=no_local,
                 push_dirs=push_dirs,
             )
             return result
@@ -769,7 +765,6 @@ class ParslBox:
         sched_opts: Optional[List[str]] = None,
         dynamic: bool = True,
         respawn: Optional[int] = None,
-        no_local: bool = False,
         push_dirs: bool = False,
     ) -> Dict[str, Any]:
         """
@@ -795,9 +790,6 @@ class ParslBox:
                 next link. The integer is the number of remaining auto-resubmissions
                 in the chain (decremented per link; 0 = no resubmit, chain ends).
                 Pass None (default) to disable the chain entirely.
-            no_local: Submit from this machine even when the database belongs
-                to a local project. By default a local project's submission is
-                pushed to the remote machine and run there.
             push_dirs: In a local project, also send the matching jobs'
                 directories over Globus Transfer before submitting.
 
@@ -829,7 +821,6 @@ class ParslBox:
                 dynamic=dynamic,
                 respawn=respawn,
                 db_path=self.db_path,
-                no_local=no_local,
                 push_dirs=push_dirs,
             )
             return result

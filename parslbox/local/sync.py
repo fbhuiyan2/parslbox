@@ -21,6 +21,7 @@ from parslbox.local.project import (
     LocalProject,
     LocalProjectError,
     find_project,
+    find_remote_project,
     save_project,
     utc_stamp,
 )
@@ -45,15 +46,31 @@ def resolve_db_path(db_path=None) -> Path:
 
 def require_project(db_path=None) -> LocalProject:
     db_path = resolve_db_path(db_path)
+    destination = find_remote_project(db_path)
+    if destination is not None:
+        raise destination.authoring_error()
     project = find_project(db_path)
     if project is None:
         raise NotALocalProject(
             f"Not a local project. PBX_DB_PATH resolves to {db_path}, and "
             f"there is no .pbxlocal.yaml beside it.\n"
-            f"Run 'pbx local init' in a project directory, or export "
+            f"Run 'pbx remote init' in a project directory, or export "
             f"PBX_DB_PATH to point at one."
         )
     return project
+
+
+def _reject_self_sync(project: LocalProject) -> None:
+    destination = Path(project.remote_db_path)
+    source = project.db_path
+    same = source.resolve() == destination.resolve()
+    if not same and source.exists() and destination.exists():
+        same = source.samefile(destination)
+    if same:
+        raise LocalProjectError(
+            "Refusing to sync: the destination resolves to the selected database "
+            f"on this machine.\nSource DB: {source}\nDestination DB: {destination}"
+        )
 
 
 def require_endpoint(project: LocalProject) -> str:
@@ -130,6 +147,9 @@ def status(db_path=None, check_remote: bool = True) -> Dict[str, Any]:
 
     resolved = resolve_db_path(db_path)
     try:
+        destination = find_remote_project(resolved)
+        if destination is not None:
+            raise destination.authoring_error()
         project = find_project(resolved)
     except _LPE as e:
         return {"is_local_project": False, "misconfigured": True,
@@ -230,8 +250,10 @@ def push(db_path=None, force: bool = False, dirs: Optional[List[Path]] = None,
     from parslbox.local import transfer as _transfer
     _transfer.check_sync_level(sync_level)
     project = require_project(db_path)
+    _reject_self_sync(project)
     require_endpoint(project)
     if dirs:
+        _transfer.reject_project_root_transfer(project, dirs)
         _transfer.require_collections(project)
     local_fp = guard.fingerprint(project.db_path)
     result: Dict[str, Any] = {"direction": "push",
@@ -251,8 +273,13 @@ def push(db_path=None, force: bool = False, dirs: Optional[List[Path]] = None,
         # there is what proves the Transfer collection is on the same
         # filesystem as the endpoint.
         snapshot = snapshot_b64(project.db_path, compute.MAX_PAYLOAD_BYTES)
+        marker = {
+            "local_root": str(project.recorded_local_root or project.local_root),
+            "remote_root": project.remote_root,
+            "created": project.created,
+        }
         put = client.run(compute.remote_put_db,
-                         project.remote_db_path, snapshot["data"])
+                         project.remote_db_path, snapshot["data"], marker)
         result["bytes"] = put["bytes"]
 
         if dirs:
@@ -301,6 +328,7 @@ def pull(db_path=None, force: bool = False) -> Dict[str, Any]:
     from parslbox.local import compute
 
     project = require_project(db_path)
+    _reject_self_sync(project)
     require_endpoint(project)
     local_fp = guard.fingerprint(project.db_path)
 
@@ -363,7 +391,7 @@ def job_dirs(project: LocalProject, statuses=("Ready", "Restart"),
 
     app_set = set(apps) if apps else None
     # Globs are accepted on --tags everywhere else in pbx; resolving them here
-    # too keeps 'pbx local push --with-dirs --tags run*' from silently sending
+    # too keeps 'pbx remote push --with-dirs --tags run*' from silently sending
     # nothing.
     tag_set = None
     if tags:
@@ -416,9 +444,9 @@ def remote_run_dir(project: LocalProject, run_dir=None) -> str:
 
 SUBMIT_REMEDY = (
     "\nOptions, safest first:\n"
-    "  pbx local status        show what changed on the remote\n"
-    "  pbx local pull          bring that work down, then submit again\n"
-    "  pbx local push --force  overwrite the remote with your copy, "
+    "  pbx remote status        show what changed on the remote\n"
+    "  pbx remote pull          bring that work down, then submit again\n"
+    "  pbx remote push --force  overwrite the remote with your copy, "
     "discarding it\n"
     "\nA submission has no --force of its own. If an allocation is still "
     "running there, pull: pushing over a database it is writing to discards "
@@ -437,12 +465,8 @@ def submit_remote(db_path, kwargs: Dict[str, Any], run_dir=None,
     from parslbox.local import compute
 
     project = require_project(db_path)
-    if not project.compute_endpoint:
-        raise LocalProjectError(
-            f"This is a local project but no Compute endpoint is configured.\n"
-            f"Add compute_endpoint to {project.yaml_path}, or pass --no-local "
-            f"to submit against the local database as an ordinary project."
-        )
+    _reject_self_sync(project)
+    require_endpoint(project)
 
     steps: Dict[str, Any] = {}
     dirs = None

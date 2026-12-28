@@ -1,239 +1,97 @@
-# LAMMPS Strong Scaling Analysis for ParslBox
+# LAMMPS strong scaling with ParslBox
 
-This directory contains scripts for orchestrating and analyzing LAMMPS strong scaling tests using ParslBox.
+The scripts register LAMMPS jobs at several GPU or core counts and register a Python analysis job. Strong scaling keeps the problem size fixed while increasing resources.
 
 ## Files
 
-- `lammps_strong_scale_orchestrator.py` - Main orchestrator script that creates jobs
-- `plot_strong-scale-results.py` - Analysis script that processes results and creates plots
-- `python_env-setup.sh` - Environment setup script for the analysis
-- `README.md` - This documentation file
+- `lammps_strong_scale_orchestrator.py` creates directories, copies inputs, and registers jobs through `ParslBox.add_jobs()`.
+- `plot_strong-scale-results.py` reads `log.lammps` files and writes plots, CSV data, and a summary.
+- `python_env-setup.sh` supplies environment settings for the analysis job.
 
-## Quick Start
+## Quick start
 
-1. **Prepare your input files** in a working directory:
-   - LAMMPS input file (e.g., `in.lammps`)
-   - Structure/data file (e.g., `data.lmp`, `model.lmp`)
-   - Force field file (e.g., `pair_coeff.dat`, `forcefield.dat`)
-
-2. **Copy the scripts** to your working directory:
-   ```bash
-   cp /path/to/parslbox/examples/strong_scaling/*.py .
-   cp /path/to/parslbox/examples/strong_scaling/*.sh .
-   ```
-
-3. **Run the orchestrator** to create jobs:
-   ```bash
-   python lammps_strong_scale_orchestrator.py polaris --gpus 1 2 4 --fstruct data.lmp --ff pair_coeff.dat
-   ```
-
-4. **Submit and monitor jobs**:
-   ```bash
-   pbx qsub          # Submit all jobs
-   pbx ls            # Monitor job status
-   ```
-
-5. **Results will be generated automatically** when all jobs complete, or run analysis manually:
-   ```bash
-   python plot_strong-scale-results.py
-   ```
-
-## Detailed Usage
-
-### Orchestrator Script
+Copy the scripts and your LAMMPS input, structure, and force-field files into one working directory. The orchestrator requires `plot_strong-scale-results.py` and `python_env-setup.sh` in that directory. Run it from that directory because it resolves these files from the shell's current working directory, not from the script's own location.
 
 ```bash
-python lammps_strong_scale_orchestrator.py <config_name> --gpus <gpu_counts> --fstruct <structure_file> --ff <forcefield_file> [options]
+python lammps_strong_scale_orchestrator.py polaris \
+  --gpus 1 2 4 --fstruct data.lmp --ff pair_coeff.dat
+
+QUEUE="prod"                  # replace with your PBS queue
+SELECT="2:ncpus=64:ngpus=4"  # two Polaris GPU nodes
+WALLTIME="4h"
+PROJECT="myproject"           # replace with your account
+
+pbx ls -t strong_scale
+pbx qsub --config polaris --job-name strong_scale --queue "$QUEUE" \
+  --select "$SELECT" --walltime "$WALLTIME" --project "$PROJECT" \
+  --tags strong_scale
 ```
 
-**Required Arguments:**
-- `config_name` - System configuration (e.g., `polaris`, `crux`, `sophia`)
-- `--gpus` - Space-separated list of GPU counts (e.g., `--gpus 1 2 4 8`)
-- `--fstruct` - Structure/data file name
-- `--ff` - Force field file name
+Replace the example settings with values for the target system and size the allocation for the registered jobs. The tag selects both the LAMMPS jobs and the analysis job. `--project/-A` is optional; omit it when the site does not require an account. The other submission flags shown here are required. For SLURM, use `pbx sbatch`, a partition for `--queue`, and a node count such as `SELECT="2"` for `--select`.
 
-**Optional Arguments:**
-- `--in` - LAMMPS input file name (default: `in.lammps`)
-- `--tag` - Job tag for organization (default: `strong_scale`)
+The orchestrator prints a bare `pbx qsub` hint. The hint is misleading with the current CLI and will not submit a valid job by itself.
 
-**Examples:**
-```bash
-# Basic strong scaling test
-python lammps_strong_scale_orchestrator.py polaris --gpus 1 2 4 --fstruct data.lmp --ff pair_coeff.dat
+## Orchestrator arguments
 
-# Custom input file and more GPU counts
-python lammps_strong_scale_orchestrator.py polaris --gpus 1 2 4 8 --fstruct model.lmp --ff forcefield.dat --in in.friction
-
-# Different system with custom tag
-python lammps_strong_scale_orchestrator.py crux --gpus 1 2 --fstruct data.lmp --ff pair_coeff.dat --tag my_scaling_test
+```text
+python lammps_strong_scale_orchestrator.py <config_name> \
+  (--gpus N [N ...] | --cores N [N ...]) \
+  --fstruct FILE --ff FILE [--in FILE] [--rankspercore N] [--tag TAG]
 ```
 
-### What the Orchestrator Does
+- `--gpus` and `--cores` are required and mutually exclusive. Provide at least two positive scale points.
+- `--fstruct` and `--ff` are required. `--in` defaults to `in.lammps`.
+- `--rankspercore` defaults to `1` for CPU scaling. `--tag` defaults to `strong_scale`.
+- Counts above the system's GPUs or cores per node must be multiples of that per-node value. The script calculates the node count with ceiling division.
 
-1. **Creates directories**: `1gpu/`, `2gpu/`, `4gpu/`, etc.
-2. **Copies files**: Input files are copied to each GPU directory
-3. **Creates jobs**: LAMMPS jobs are added to pbx with proper GPU allocation
-4. **Sets dependencies**: Jobs run in sequence (1gpu → 2gpu → 4gpu → analysis)
-5. **Adds analysis job**: Python analysis runs after all LAMMPS jobs complete
+CPU mode still registers the app as `lammps-kk`, not the plain `lammps` app. The target configuration therefore needs a suitable Kokkos LAMMPS executable even for `--cores` runs.
 
-### Analysis Script
-
-The analysis script runs automatically as the final job, but can also be run manually:
+Examples:
 
 ```bash
-python plot_strong-scale-results.py [--base-dir DIR] [--output-prefix PREFIX]
+python lammps_strong_scale_orchestrator.py polaris \
+  --gpus 1 2 4 --fstruct data.lmp --ff pair_coeff.dat --in in.friction
+
+python lammps_strong_scale_orchestrator.py crux \
+  --cores 1 8 64 --fstruct data.lmp --ff pair_coeff.dat --rankspercore 2
 ```
 
-**Options:**
-- `--base-dir` - Directory containing GPU subdirectories (default: current directory)
-- `--output-prefix` - Prefix for output files (default: `strong_scaling`)
+## Registered jobs and dependencies
 
-### Generated Output Files
+For each scale point, the script creates `<count>gpu/` or `<count>core/`, copies the three input files, and registers a `lammps-kk` job. GPU jobs receive `ngpus` and `nnodes`. CPU jobs use fractional `node_occupancy` below one node, or whole-node resource settings otherwise.
 
-The analysis script generates several files:
+The script does not pass parent IDs between LAMMPS jobs. They are independent registrations, not a sequential chain. The analysis job receives only the last LAMMPS job as its parent. It is therefore not guaranteed to wait for every scale point. Add the required parent dependencies explicitly if the analysis must wait for all logs.
 
-1. **`strong_scaling_performance.png`** - Performance vs GPU count plots
-2. **`strong_scaling_efficiency.png`** - Scaling efficiency and speedup plots
-3. **`strong_scaling_data.csv`** - Raw performance and efficiency data
-4. **`strong_scaling_summary.txt`** - Summary report with key metrics
+The analysis job uses the `python` app, `node_occupancy=0.1`, the same tag, and `python_env-setup.sh` as its environment file.
 
-All plots are publication-ready with 300 DPI resolution.
+## Analysis
 
-## Directory Structure
+Run the analysis manually when needed:
 
-After running the orchestrator, your directory will look like:
-
-```
-working_directory/
-├── in.lammps                           # Original input file
-├── data.lmp                           # Original structure file
-├── pair_coeff.dat                     # Original force field file
-├── lammps_strong_scale_orchestrator.py
-├── plot_strong-scale-results.py
-├── python_env-setup.sh
-├── 1gpu/
-│   ├── in.lammps                      # Copied files
-│   ├── data.lmp
-│   ├── pair_coeff.dat
-│   └── log.lammps                     # Generated by LAMMPS
-├── 2gpu/
-│   └── (same structure)
-├── 4gpu/
-│   └── (same structure)
-├── strong_scaling_performance.png      # Generated plots
-├── strong_scaling_efficiency.png
-├── strong_scaling_data.csv
-└── strong_scaling_summary.txt
+```bash
+python plot_strong-scale-results.py \
+  --base-dir . --output-prefix strong_scaling --mode auto
 ```
 
-## Performance Data Extraction
+`--mode` accepts `gpu`, `core`, or `auto`. Auto-detection looks for directories ending in `gpu` or `core`. The default output prefix is `strong_scaling` and produces:
 
-The analysis script looks for this specific line format in `log.lammps` files:
+- `strong_scaling_performance.png`
+- `strong_scaling_efficiency.png`
+- `strong_scaling_data.csv`
+- `strong_scaling_summary.txt`
 
-```
+The plots are saved at 300 DPI. The analyzer searches each `log.lammps` from the bottom for a line like:
+
+```text
 Performance: 2.215 ns/day, 10.834 hours/ns, 25.639 timesteps/s, 63.483 katom-step/s
 ```
 
-It extracts the performance data from the **bottom** of the log file (most recent data) and uses:
-- `timesteps/s` for primary scaling analysis
-- `katom-step/s` for secondary analysis
-- Other metrics are recorded but not used in scaling calculations
+It records ns/day, hours/ns, timesteps/s, and atom-step/s, normalizing the atom-step prefix to katom-step/s. It also reads the last `timestep` value.
 
-## Scaling Metrics
+Speedup is performance divided by the first successfully parsed scale point. Efficiency is speedup divided by `count / baseline_count`, multiplied by 100. The baseline is not required to be one GPU or core.
 
-The analysis calculates:
+## Environment and troubleshooting
 
-- **Speedup**: Performance_N / Performance_1
-- **Efficiency**: (Speedup / GPU_ratio) × 100%
-- **Ideal scaling**: Linear relationship for comparison
+`python_env-setup.sh` sets `PYTHONPATH`, `MPLBACKEND=Agg`, and `MPLCONFIGDIR`. Its module loads and package installations are commented examples, not completed setup. Install matplotlib, numpy, and pandas and uncomment site-appropriate commands before running the analysis.
 
-## Environment Setup
-
-The `python_env-setup.sh` script handles:
-- Loading Python modules
-- Setting environment variables
-- Verifying required packages (matplotlib, numpy, pandas)
-- Configuring matplotlib for headless operation
-
-Modify this script based on your system's module environment.
-
-## Troubleshooting
-
-**Common Issues:**
-
-1. **No performance data found**: Check that LAMMPS jobs completed successfully and `log.lammps` files contain the performance line.
-
-2. **Module not found errors**: Ensure the environment setup script is properly configured for your system.
-
-3. **Job dependency issues**: Check job IDs and dependencies with `pbx ls`.
-
-4. **Permission errors**: Ensure scripts are executable: `chmod +x *.py *.sh`
-
-**Debugging:**
-
-- Check individual log files in GPU directories
-- Verify job status with `pbx ls --status Failed`
-- Run analysis script manually to see detailed error messages
-
-## Customization
-
-You can customize the scripts for your specific needs:
-
-- **Different performance metrics**: Modify the regex pattern in `extract_performance_data()`
-- **Additional plots**: Add new plotting functions to the analyzer
-- **Different file names**: Adjust file patterns in the scripts
-- **Custom job resources**: Modify the pbx command construction in the orchestrator
-
-## System Requirements
-
-- ParslBox properly configured for your system
-- Python 3.7+ with matplotlib, numpy, pandas
-- LAMMPS configured in ParslBox
-- Sufficient storage for multiple job directories
-
-## Integration with ParslBox
-
-The scripts integrate seamlessly with the existing ParslBox infrastructure:
-
-- Uses ParslBox API for job creation and management
-- Follows ParslBox job dependency patterns
-- Compatible with all ParslBox-supported systems
-- Leverages existing LAMMPS app configuration
-
-## Performance Considerations
-
-- **Storage**: Each GPU directory contains a full copy of input files
-- **Dependencies**: Jobs run sequentially to ensure proper scaling measurement
-- **Analysis**: Runs with minimal CPU resources (10% node occupancy)
-- **Plots**: Generated with publication-ready quality (300 DPI)
-
-## Example Workflow
-
-```bash
-# 1. Set up working directory
-mkdir my_scaling_test
-cd my_scaling_test
-
-# 2. Copy your LAMMPS input files
-cp /path/to/in.lammps .
-cp /path/to/data.lmp .
-cp /path/to/pair_coeff.dat .
-
-# 3. Copy scaling scripts
-cp /path/to/parslbox/examples/strong_scaling/*.py .
-cp /path/to/parslbox/examples/strong_scaling/*.sh .
-
-# 4. Run orchestrator
-python lammps_strong_scale_orchestrator.py polaris --gpus 1 2 4 --fstruct data.lmp --ff pair_coeff.dat
-
-# 5. Submit jobs
-pbx qsub
-
-# 6. Monitor progress
-pbx ls
-
-# 7. View results (generated automatically)
-ls strong_scaling_*
-```
-
-This workflow provides a complete strong scaling analysis with minimal manual intervention.
+If analysis finds no data, check that every expected directory contains a readable `log.lammps` with the performance line. Use `pbx ls --status Failed` and the individual job logs to diagnose registration or execution failures. Check dependencies with `pbx info <ids> --parents` when analysis starts before all expected logs are available.

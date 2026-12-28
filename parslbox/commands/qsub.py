@@ -32,7 +32,6 @@ def submit_to_scheduler(
     dynamic: bool = True,
     respawn: Optional[int] = None,
     db_path: Optional[Path] = None,
-    no_local: bool = False,
     push_dirs: bool = False,
 ):
     """
@@ -57,7 +56,6 @@ def submit_to_scheduler(
         dynamic=dynamic,
         respawn=respawn,
         db_path=db_path,
-        no_local=no_local,
         push_dirs=push_dirs,
     )
 
@@ -122,10 +120,6 @@ def qsub(
         Optional[int],
         typer.Option("--respawn", help="Enable the self-respawn chain: at walltime, mark in-flight jobs Restart and auto-submit the next link. The integer is the number of remaining auto-resubmissions in the chain (decremented per link; 0 = no resubmit, chain ends after this run).")
     ] = None,
-    no_local: Annotated[
-        bool,
-        typer.Option("--no-local", help="Submit here even if this is a local project (default: hand the submission to the remote machine).")
-    ] = False,
     push_dirs: Annotated[
         bool,
         typer.Option("--push-dirs", help="In a local project, also send the matching jobs' directories over Globus Transfer before submitting.")
@@ -160,11 +154,12 @@ def qsub(
             sched_opts=sched_opts,
             dynamic=dynamic,
             respawn=respawn,
-            no_local=no_local,
             push_dirs=push_dirs,
         )
 
         # CLI-specific output formatting
+        for warning in result.get("warnings", []):
+            typer.secho(f"⚠  {warning}", fg=typer.colors.YELLOW, err=True)
         if result.get("matched_jobs") is not None:
             tags_used = result.get("resolved_tags") or tags_list
             filt = []

@@ -8,11 +8,15 @@ replacement -- so everything below the network is exercised for real.
 from pathlib import Path
 
 import pytest
+import yaml
 
 from parslbox.database import database
 from parslbox.local import compute, guard, sync, transfer
 from parslbox.local.guard import SyncConflict
-from parslbox.local.project import LOCAL_DB_NAME, LocalProjectError, init_project
+from parslbox.local.project import (
+    LOCAL_DB_NAME, PROJECT_FILE, REMOTE_PROJECT_FILE, LocalProjectError,
+    find_remote_project, init_project,
+)
 
 
 @pytest.fixture
@@ -44,6 +48,12 @@ def test_push_creates_the_remote_database(wired):
     result = sync.push(db_path=wired.db_path)
     assert result["fingerprint"]["count"] == 1
     assert guard.fingerprint(remote_db(wired))["count"] == 1
+    assert not (Path(wired.remote_root) / PROJECT_FILE).exists()
+    marker = Path(wired.remote_root) / REMOTE_PROJECT_FILE
+    assert yaml.safe_load(marker.read_text()) == {
+        "local_root": str(wired.local_root), "remote_root": wired.remote_root, "created": wired.created,
+    }
+    assert find_remote_project(wired.remote_db_path).warning is None
 
 
 def test_push_records_the_sync(wired):
@@ -60,8 +70,12 @@ def test_second_push_is_allowed_when_the_remote_is_untouched(wired):
     add(wired.db_path, "/remote/a")
     sync.push(db_path=wired.db_path)
     add(wired.db_path, "/remote/b")
+    marker = Path(wired.remote_root) / REMOTE_PROJECT_FILE
+    metadata = yaml.safe_load(marker.read_text())
+    marker.write_text(yaml.safe_dump({**metadata, "local_root": "/old/source"}))
     result = sync.push(db_path=wired.db_path)
     assert result["fingerprint"]["count"] == 2
+    assert yaml.safe_load(marker.read_text()) == metadata
 
 
 def test_push_refuses_when_the_remote_moved(wired):
@@ -264,8 +278,8 @@ def test_submit_remote_restates_the_refusal_for_a_submission(wired, monkeypatch)
                             "queue": "debug", "select": "1", "walltime": 10})
     message = str(e.value)
     assert "has changed since the last sync" in message
-    assert "pbx local pull" in message
-    assert "pbx local push --force" in message
+    assert "pbx remote pull" in message
+    assert "pbx remote push --force" in message
     assert "remote_submit" not in submitted
 
 
@@ -298,13 +312,44 @@ def test_submit_remote_takes_no_force_or_sync_level(wired):
     assert "force" not in params and "sync_level" not in params
 
 
+@pytest.mark.parametrize("operation", ["push", "pull", "submit_remote"])
+def test_same_database_is_refused_before_network(tmp_path, monkeypatch, operation):
+    # A different spelling of the path must not evade the same-file check.
+    source = tmp_path / "source"
+    source.mkdir()
+    destination = tmp_path / "hpc"
+    destination.symlink_to(source, target_is_directory=True)
+    project = init_project(source, remote_root=str(destination),
+                           compute_endpoint="stand-in")["project"]
+
+    def unexpected(*a, **kw):
+        pytest.fail("must not contact Globus to sync a database to itself")
+
+    monkeypatch.setattr(compute.ComputeClient, "run", unexpected)
+    args = (project.db_path, {}) if operation == "submit_remote" else (project.db_path,)
+    with pytest.raises(LocalProjectError, match="destination resolves to the selected database"):
+        getattr(sync, operation)(*args)
+    assert not (source / REMOTE_PROJECT_FILE).exists()
+
+
+def test_push_dirs_cannot_copy_project_root(wired, monkeypatch):
+    def unexpected(*a, **kw):
+        pytest.fail("the project root must not be transferred or synced")
+
+    monkeypatch.setattr(compute.ComputeClient, "run", unexpected)
+    add(wired.db_path, wired.remote_root)
+    with pytest.raises(transfer.TransferError, match="contains the ParslBox project database"):
+        sync.submit_remote(wired.db_path, {}, push_dirs=True)
+    assert not Path(wired.remote_db_path).exists()
+
+
 def test_submit_remote_without_an_endpoint_is_refused(tmp_path, monkeypatch):
     local_root = tmp_path / "local"
     local_root.mkdir()
     outcome = init_project(local_root, remote_root=str(tmp_path / "remote"))
     with pytest.raises(LocalProjectError) as e:
         sync.submit_remote(outcome["project"].db_path, {})
-    assert "--no-local" in str(e.value)
+    assert "Add compute_endpoint" in str(e.value)
 
 
 def test_pull_into_a_fresh_project_needs_no_force(tmp_path, monkeypatch):
@@ -999,15 +1044,23 @@ def test_the_endpoint_reads_the_key_the_payload_writes(wired, monkeypatch):
     The two sides live in different modules with nothing to couple them, so
     the test above could stay green against a reader looking for any other
     name. Here `remote_submit` actually runs, and the directory has to come
-    out the far end as submit_job's `run_dir` keyword.
+    out the far end as submit_job_here's `run_dir` keyword.
     """
     import parslbox.commands.helpers.submit_helpers as submit_helpers
     seen = {}
     # remote_submit exports these; pre-set so monkeypatch restores them.
     monkeypatch.setenv("PBX_DB_PATH", "")
     monkeypatch.setenv("PBX_CONFIG_PATH", "")
-    monkeypatch.setattr(submit_helpers, "submit_job",
-                        lambda **kw: seen.update(kw) or {"success": True})
+    def direct_only(**kw):
+        assert find_remote_project(kw["db_path"]) is not None
+        seen.update(kw)
+        return {"success": True}
+
+    def unexpected(**kw):
+        pytest.fail("the endpoint must not call the routing helper")
+
+    monkeypatch.setattr(submit_helpers, "submit_job_here", direct_only)
+    monkeypatch.setattr(submit_helpers, "submit_job", unexpected)
     # No canned result: let every remote call reach its real implementation.
     monkeypatch.setattr(compute.ComputeClient, "run",
                         lambda self, fn, *a, **kw: fn(*a))

@@ -404,15 +404,6 @@ class QSubSchema(McpSchema):
         ),
     )
 
-    no_local: bool = Field(
-        default=False,
-        description=(
-            "Submit from this machine even when the database belongs to a local project. "
-            "By default, in a local project the database is pushed to the remote machine, "
-            "the submission runs there, and the result is pulled back."
-        ),
-    )
-
     push_dirs: bool = Field(
         default=False,
         description=(
@@ -507,15 +498,6 @@ class SBatchSchema(McpSchema):
             "marks in-flight jobs Restart and auto-submits the next link, continuing "
             "until all jobs reach Done/Failed or respawn reaches 0. Pass None "
             "(default) to disable the chain entirely."
-        ),
-    )
-
-    no_local: bool = Field(
-        default=False,
-        description=(
-            "Submit from this machine even when the database belongs to a local project. "
-            "By default, in a local project the database is pushed to the remote machine, "
-            "the submission runs there, and the result is pulled back."
         ),
     )
 
@@ -802,7 +784,7 @@ class UseDatabaseSchema(McpSchema):
     path: str = Field(
         description=(
             "Absolute path to the project directory, or directly to a .db file. "
-            "A directory holding a .pbxlocal.yaml resolves to its "
+            "A directory holding .pbxlocal.yaml or .pbxremote.yaml resolves to its "
             "job_database_pbx-local.db; any other directory resolves to "
             "job_database_pbx.db. Relative paths are rejected -- they would resolve "
             "against the server's working directory, not yours."
@@ -823,6 +805,7 @@ class UseDatabaseSchema(McpSchema):
             "Create the database if it does not exist. Default false: a path that is "
             "not already a database is refused, because a typo would otherwise bind "
             "the session to a new empty database that looks like a project with no "
-            "jobs. Set true only when deliberately starting a new project here."
+            "jobs. Set true only when deliberately starting a new ordinary database. "
+            "It does not bypass HPC destination marker validation."
         ),
     )

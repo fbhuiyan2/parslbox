@@ -1,244 +1,160 @@
 ---
 name: pbx-setup
-description: Set up ParslBox from scratch — install it into a Python environment if needed, then create and fully fill in a config.yaml for the chosen HPC systems and apps. Covers first-time setup, an additional project-local config, reconfiguring an existing one, and writing a config on a laptop for a remote HPC. Use when the user says they want to set up, install, or configure parslbox/pbx, when `pbx` is missing, or when a config is missing, incomplete, or still has placeholder paths.
+description: Set up ParslBox from scratch in a Python environment, then create and complete config.yaml for chosen high-performance computing (HPC) systems and apps. Covers first-time setup, project-local configs, reconfiguration, and writing a config on a laptop for remote HPC. Use for installation or configuration requests, missing pbx, or incomplete placeholder paths.
 ---
 
 # Setting up ParslBox
 
-Reference: [docs/config-file.md](docs/config-file.md) — what each key means and
-which blanks are fatal. [docs/commands.md](docs/commands.md) for `pbx` usage
-afterwards.
+Read [docs/config-file.md](docs/config-file.md) for config keys and [docs/commands.md](docs/commands.md) for later command-line interface (CLI) work. See [docs/apps.md](docs/apps.md) for app behavior and custom-app registration.
 
-A generated config is a **scaffold, not a working setup**. Writing the file is
-the middle of this job, not the end. Do not tell the user setup is complete
-while placeholders remain.
+A generated config is a **scaffold, not a working setup**. Do not report completion while required placeholders remain.
 
 ## Rules
 
-- **Never guess which machine you are on.** State your evidence, ask for
-  confirmation.
-- **Never pass `force=True` to `create_config`.** It renames the user's
-  existing config. If one exists, show it and let the user decide.
-- **Never remove `module purge` / `module reset`** from an
-  `environment_setup` block. Add below them.
-- Ask before writing outside the directory the user named.
+- Identify the machine from evidence and ask for confirmation. ParslBox does not map hostnames to system names.
+- Ask before writing outside the directory named by the user or changing an existing file.
+- Do not pass `force=True` to `create_config` on your own initiative. Show an existing config and let the user choose whether to keep it, move elsewhere, or replace it.
+- Keep `module purge` and `module reset` at the start of generated environment blocks. Add site-specific commands below them.
+- Let the user run site-specific commands and choose shell persistence. Offer export lines without editing shell startup files or agent configuration.
 
----
+## Phase 0 - Establish the target
 
-## Phase 0 — Establish what you are setting up
+Resolve three questions before writing anything.
 
-Three questions. Resolve all three before touching anything.
-
-**0a. Which machine will run the jobs?** Gather evidence first:
+**0a. Which machine will run the jobs?** Gather evidence:
 
 ```bash
-hostname; echo "---"
-command -v qstat sbatch squeue 2>/dev/null; echo "---"
-env | grep -E '^(PBS|SLURM)_' | head; echo "---"
+hostname
+command -v qstat sbatch squeue 2>/dev/null
+env | grep -E '^(PBS|SLURM)_' | head
 ls -d /lus /eagle /grand /pscratch /scratch 2>/dev/null
 ```
 
-A scheduler binary on `PATH` plus a recognizable hostname means you are
-probably on an HPC login node. Nothing matching means a local machine. Say
-which you think it is and what made you think so, then ask. Nothing in
-parslbox maps hostnames to system names, so this is always a guess.
+Scheduler binaries and hostnames provide evidence, not proof. State the inference and supporting evidence, then ask for confirmation.
 
-**0b. If the jobs will run elsewhere**, ask which of these the user wants:
+**0b. If jobs will run elsewhere, which route does the user want?**
 
-- **A config to copy over** — you write `config.yaml` here, they copy it to
-  `~/.parslbox/` on the HPC. Everything machine-specific has to be *asked*,
-  not detected.
-- **`pbx local`** — author jobs on this machine, run them on the remote one
-  over Globus. That is a different feature; see
-  [docs/remote-workflow.md](docs/remote-workflow.md) and stop following this
-  skill for the transfer parts.
+- **A config to copy:** write `config.yaml` locally for the user to copy to `~/.parslbox/` on HPC. Ask for every machine-specific value rather than detecting it locally.
+- **`pbx remote`:** author jobs locally and submit through a Globus Compute endpoint on HPC. Optional Globus Transfer copies job directories. The route is not a config-copy mechanism. Follow [docs/remote-workflow.md](docs/remote-workflow.md) and stop using this skill for transfer steps.
 
-**0c. Where does the config go?**
+The remote command is `pbx remote` only. Removed `--no-local` and `no_local` arguments are not alternatives. Direct submission from an HPC login node needs an updated ParslBox installation, the HPC config and database, and scheduler access.
 
-- `~/.parslbox/config.yaml` — the default, used when nothing is set.
-- A project directory, e.g. `/scratch/myproject` — requires
-  `export PBX_CONFIG_PATH=/scratch/myproject`.
+**0c. Where should the config and database go?**
 
-If project-local, say this plainly: **setting `PBX_CONFIG_PATH` does not move
-the database.** It is created at `PBX_DB_PATH`, or `~/.parslbox` if that is
-unset. Ask whether they also want `PBX_DB_PATH` set to the project directory.
+The default pair is `~/.parslbox/config.yaml` and `~/.parslbox/job_database_pbx.db`. A project-local config requires an absolute `PBX_CONFIG_PATH`. Setting it does not move the database. The database independently uses `PBX_DB_PATH` or the home default. Ask whether the user also wants a project-local database.
 
-Both are ordinary shell variables — they vanish with the shell. Tell the user
-to add them to their shell profile if the project is not a one-off, and give
-them the exact lines (Phase 7).
-
-Check what already exists before proposing anything:
+Check existing settings and files before proposing changes:
 
 ```bash
-echo "PBX_CONFIG_PATH=${PBX_CONFIG_PATH:-unset}  PBX_DB_PATH=${PBX_DB_PATH:-unset}"
+echo "PBX_CONFIG_PATH=${PBX_CONFIG_PATH:-unset} PBX_DB_PATH=${PBX_DB_PATH:-unset}"
 ls -l ~/.parslbox/config.yaml ./config.yaml 2>/dev/null
 ```
 
----
+## Phase 1 - Make pbx usable here
 
-## Phase 1 — Make sure pbx is usable here
+Check the current environment before installing:
 
 ```bash
 command -v pbx || echo "pbx not on PATH"
 cd /tmp && python -c "import parslbox; print(parslbox.__file__)" 2>/dev/null || echo "not importable"
 ```
 
-There is no `pbx --version`; `command -v` is the check. Run the import from
-`/tmp`, not from the repo — inside the repo directory `import parslbox`
-succeeds from the source tree even when nothing is installed, so the same
-check there would tell you everything is fine when it is not.
+No `pbx --version` flag exists. Run the import from `/tmp`, because importing inside the checkout can resolve to the source tree even when nothing is installed.
 
-Already working → go to Phase 2.
-
-Not working → ask whether parslbox is installed in an environment that is not
-active, and if so how to activate it.
-
-Once you have the activation command, **prefix every later command in this
-skill with it**, in the same shell invocation — each bash call starts fresh,
-so activating once does not carry over:
+If pbx works, continue to Phase 2. Otherwise ask whether an existing environment is inactive and how to activate it. Prefix each later shell invocation with that activation command because fresh shells do not inherit earlier activation:
 
 ```bash
-source /abs/path/.uvenv/bin/activate && python -c "..."
+source /path/to/parslbox/.uvenv/bin/activate && python -c "import parslbox"
 ```
 
-Say which prefix you are using so the user can reproduce it by hand.
+Record the exact activation command for Phase 4.
 
-No environment at all → install. You need the repo path (`git clone
-https://github.com/fbhuiyan2/parslbox.git` if they do not have it). Check what
-is available and prefer uv:
+If no environment exists, ask permission to install and confirm the checkout path. The [repository README](https://github.com/fbhuiyan2/parslbox/blob/develop/README.md) gives the clone URL and alternatives. Check available tools and conda state:
 
 ```bash
 command -v uv conda python3 2>/dev/null
-```
-
-**Check for an active conda environment first.** If `$CONDA_PREFIX` is set
-and you are about to create a uv or venv environment, Poetry will ignore the
-environment you create and install into its own under
-`~/.cache/pypoetry/virtualenvs/` — `pbx` then never lands on `PATH`, and the
-failure looks nothing like its cause. Conda's `base` is often auto-activated
-in a login shell, so check rather than assume:
-
-```bash
 echo "CONDA_PREFIX=${CONDA_PREFIX:-unset}"
 ```
 
-If it is set and the user wants a uv or venv install, clear it **for the
-install commands** by prefixing them:
+An active conda environment, including `base`, can make Poetry install into `~/.cache/pypoetry/virtualenvs/` instead of a new uv or venv environment. The misplaced install leaves `pbx` off `PATH`. For a uv or venv install, clear `CONDA_PREFIX` and `CONDA_DEFAULT_ENV` only for the install commands with `env -u`. Do not rely on `conda deactivate` in a non-interactive shell. It may be undefined and leave both variables set. A conda installation can keep the active environment.
+
+For uv, replace the example checkout path and run these steps in one shell:
 
 ```bash
-env -u CONDA_PREFIX -u CONDA_DEFAULT_ENV sh -c '<install command>'
+cd /path/to/parslbox
+env -u CONDA_PREFIX -u CONDA_DEFAULT_ENV uv venv -p 3.11.9 .uvenv
+env -u CONDA_PREFIX -u CONDA_DEFAULT_ENV sh -c '. .uvenv/bin/activate && uv pip install poetry && poetry install'
 ```
 
-Do not use `conda deactivate` for this. It is a shell function that only
-exists in a shell where `conda init` has run, so in the non-interactive shell
-you get per bash call it fails with
-`CondaError: Run 'conda init' before 'conda deactivate'` and leaves
-`CONDA_PREFIX` set — you would carry on believing you had cleared it.
-
-If the user wants a conda install instead, an active conda env is fine as is.
-
-Chain the steps in a single shell invocation — a fresh bash call does not
-inherit the previous one's activation.
-
-**uv** (preferred):
-
-```bash
-cd <repo> && env -u CONDA_PREFIX -u CONDA_DEFAULT_ENV uv venv -p 3.11.9 .uvenv
-cd <repo> && env -u CONDA_PREFIX -u CONDA_DEFAULT_ENV sh -c '. .uvenv/bin/activate && uv pip install poetry && poetry install'
-```
-
-(Drop the `env -u ...` prefix if `CONDA_PREFIX` was already unset.)
-
-**conda**:
+Omit the `env -u` prefixes when both variables are already unset. For conda, use:
 
 ```bash
 conda create -y -n parslbox python=3.11.9
-cd <repo> && conda run -n parslbox pip install poetry
-cd <repo> && conda run -n parslbox poetry install
+cd /path/to/parslbox && conda run -n parslbox pip install poetry
+cd /path/to/parslbox && conda run -n parslbox poetry install
 ```
 
-Extras, added to `poetry install` as `--extras "..."` — `agentic` (MCP
-server), `remote` (Globus), `simulation` (ase and pymatgen, for the user's
-own scripts; no built-in app imports them), or `--all-extras`. Core is right
-if the user is unsure; extras can be added later.
+Add extras to `poetry install` when needed: `--extras "agentic"` for Model Context Protocol (MCP) tools, `--extras "remote"` for Globus, `--extras "simulation"` for ase and pymatgen in user scripts, or `--all-extras`. The core install is sufficient when the user is unsure. Extras can be added later.
 
-Then confirm it worked, from outside the repo. If `pbx` is missing here, the
-install went into Poetry's own virtualenv — re-run it with the `env -u` prefix
-above rather than hunting under `~/.cache/pypoetry/`:
+Verify from outside the checkout with the chosen activation. For uv:
 
 ```bash
-cd /tmp && <activate> && command -v pbx && python -c "import parslbox"
+cd /tmp
+source /path/to/parslbox/.uvenv/bin/activate
+command -v pbx
+python -c "import parslbox; print(parslbox.__file__)"
 ```
 
-Record the exact activation command — Phase 4 writes it into the config so
-the compute node can find `pbx`.
+For conda, run the same checks from `/tmp` with `conda run -n parslbox`. If `pbx` is missing after the uv install, repeat it with the `env -u` prefixes rather than searching the Poetry cache.
 
-**If the target is a different machine**, this phase installs parslbox *here*
-only so you can generate the config. Generating a config requires parslbox to
-be importable, so either do that, or ssh to the HPC and run this skill there
-instead. Say which you are doing.
+When the target is another machine, a local install only generates the config. ParslBox must also be installed on the target before jobs run. Ask the user to run this skill in a target shell or supply confirmed target activation commands. Do not invent them.
 
----
+## Phase 2 - Choose systems and apps
 
-## Phase 2 — Choose systems and apps
+The public static methods work before a config exists:
 
 ```bash
-python -c "
+python -c "from parslbox.api import ParslBox; print(ParslBox.available_systems()); print(ParslBox.builtin_apps())"
+```
+
+Present scheduler, CPU cores, registry GPU count and type, and MPI backend, not just names. Registry values are static class attributes, not runtime detection. Ask which systems have user accounts and which apps will run.
+
+`ParslBox.create_config` accepts built-in apps. Custom apps are registered later through `custom_apps` in the config.
+
+## Phase 3 - Write the base config
+
+Use interactive `pbx config` or the public static `ParslBox.create_config(path, systems, apps=None, force=False)` application programming interface (API). If a config exists at the target, show it and ask whether to keep it, write elsewhere, or replace it. Only an explicit replacement choice permits `force=True`. It renames the old file to `config.yaml.backup.<timestamp>` and reports `backed_up`. It does not delete the old file or change the database.
+
+```python
 from parslbox.api import ParslBox
-for s in ParslBox.available_systems():
-    gpu = f\"{s['gpus_per_node']}x {s['gpu_type']}\" if s['gpus_per_node'] else 'no gpu'
-    print(f\"{s['name']:20} {s['scheduler']:6} {gpu:12} {s['cores_per_node']} cores\")
-print('apps:', ', '.join(ParslBox.builtin_apps()))
-"
+
+result = ParslBox.create_config(
+    "/scratch/myproject",
+    systems=["polaris"],
+    apps=["lammps-kk", "vasp"],
+)
+print(result)
 ```
 
-Show the table, not just the names — a user who does not know these machines
-cannot choose from names alone. Ask which systems they have accounts on, and
-which apps they will run.
+Confirm the example values before using them. `path` is a directory. `.` and `~` have special meanings, while a confirmed absolute custom path avoids ambiguity. `apps=None` or an empty list selects `["python"]`.
 
----
+Report `config_path` and `db_path` from the result. Database creation is independent of the config directory and uses `PBX_DB_PATH` or the home default. An existing database remains unchanged.
 
-## Phase 3 — Write the config
+## Phase 4 - Fill pbx_python_env_setup
 
-If a config already exists at the target path, show it and ask: keep it, write
-somewhere else, or replace it. Only if the user explicitly chooses replace,
-pass `force=True` — it renames the old file to
-`config.yaml.backup.<timestamp>` and reports the name.
+Fill `pbx_python_env_setup` for every selected system. Generated `submit.sh` inserts this block before `exec pbx run`. An unfilled block can leave `pbx` off `PATH` and fail with `pbx: command not found` unless the allocation already provides `pbx` another way.
 
-```bash
-python -c "
-from parslbox.api import ParslBox
-r = ParslBox.create_config('<dir>', systems=['<sys>'], apps=['<app>'])
-print(r)
-"
-```
-
-Pass an absolute path. A relative one resolves against the current working
-directory, which is rarely where the user meant.
-
-Report `config_path` and `db_path` from the result.
-
----
-
-## Phase 4 — Fill `pbx_python_env_setup` (required)
-
-This is the one that breaks jobs silently. It is substituted into
-`submit.sh` ahead of the final `exec pbx run`; left unfilled, the batch job
-dies with `pbx: command not found` after the scheduler has already allocated
-the nodes.
-
-`pbx config` generates it with a module reset and comments:
+The generator emits two live module lines and comments:
 
 ```yaml
 polaris:
   pbx_python_env_setup: |
     module purge
     module reset
-    # Add your module load and conda activate commands here
-    ...
+    # Add confirmed activation commands here
 ```
 
-Keep the two `module` lines and add the real activation commands under them:
+Keep both module lines and add the confirmed target commands below them:
 
 ```yaml
 polaris:
@@ -249,153 +165,122 @@ polaris:
     conda activate parslbox
 ```
 
-Do not try to solve this with PBS `-V` or SLURM `--export=ALL` instead. The
-job's own shell init runs after the inherited environment is applied, so the
-site's default modules can land on top of it and reorder `PATH`. This block
-runs last, which is why it wins.
+The conda lines are an example, not a universal site default. A uv or venv environment instead needs a confirmed absolute command such as `source /absolute/path/.uvenv/bin/activate`. Ask the user to confirm paths and test activation on the target.
 
-- **Setting up on the target machine** — use the environment from Phase 1. If
-  it is a conda env, `module load conda` then `conda activate <name>`. If it
-  is a uv/venv, `source /abs/path/.uvenv/bin/activate`. Confirm the path with
-  the user; a relative path will not work from a compute node.
-  Then check the commands actually work before writing them in:
+Do not rely on PBS `-V` or SLURM `--export=ALL` to preserve the login environment. Site shell initialization can change modules and `PATH` after inheritance. The config block runs immediately before `exec pbx run`.
 
-  ```bash
-  conda env list            # the env you are about to name is in here
-  ls /abs/path/.uvenv/bin/activate
-  ```
+For a config written for another machine, ask for the exact HPC activation commands. Local inspection cannot establish them. If ParslBox is absent on the target, installation is a prerequisite. The user can run this skill there or install it and return the confirmed activation lines. Never guess module names or paths.
 
-- **Writing for a remote machine** — you cannot know this, and you cannot
-  check it. Ask the user for the exact activation commands for the HPC.
+## Phase 5 - Checkpoint before app configs
 
-  If parslbox is not installed there yet, that is a prerequisite, not a
-  detail: the config is useless until it is. Tell them so, and offer the two
-  routes — run this same skill on the HPC login node (simplest), or install
-  it there by hand with the Phase 1 commands and bring the activation lines
-  back here. Do not invent plausible-looking module commands to fill the gap.
-
----
-
-## Phase 5 — Checkpoint
-
-Tell the user plainly:
-
-> The base config is written and the pbx environment is set. The **app
-> configs are not** — each app still has a placeholder executable path.
-
-Show what is left:
+Stop and report that the base config and pbx environment are set, while compiled-app configs remain unfinished. Show the remaining work with the reported `config_path`:
 
 ```bash
-grep -nE '^[[:space:]]*executable_path: "/path/to/your/' <config_path>
+CONFIG_PATH="/scratch/myproject/config.yaml"
+grep -nE '^[[:space:]]*executable_path: "/path/to/your/' "$CONFIG_PATH"
 ```
 
-Anchor the pattern like that. Every generated config carries a commented
-example-app template that also contains `/path/to/your/`; a bare grep reports
-it forever and you would tell the user a finished config is unfinished.
+Replace the example `CONFIG_PATH` with the reported value. The anchored pattern finds live compiled-app entries. A commented example-app template also contains `/path/to/your/`, so an unanchored search overreports placeholders.
 
-Ask whether to set up the app configs now. If they decline, stop here and tell
-them jobs for those apps will fail until the paths are filled.
+Ask whether to configure the apps now. If the user declines, stop and name the affected apps and systems. Jobs needing those executable paths will fail until the paths are filled.
 
----
+## Phase 6 - Fill app configs
 
-## Phase 6 — App configs
+Work one system at a time. For each compiled app and system pair found by the scan, first ask for a working submission script on the target. Extract and confirm:
 
-Work through them grouped by system, not by app — the user is recalling one
-machine's layout at a time, and the module names come from the same place as
-the binary path.
+- the absolute binary path for `executable_path`;
+- the required `module load` and `export` lines for `environment_setup`.
 
-For each app × system pair that appears in the grep above:
-
-**First ask for an existing submission script.** A working LAMMPS/VASP/ORCA
-job script on that machine already contains both things you need. Read it and
-extract:
-
-- the absolute path to the binary → `executable_path`
-- the `module load` / `export` lines → `environment_setup`
-
-Show the user what you extracted and confirm before writing it.
-
-**If there is no script**, ask directly for the binary path (an absolute path
-on that system) and the modules the app needs.
-
-If the user does not know where the binary is, help them look — on the target
-machine:
+Show the extracted values before writing them. If no script exists, ask directly for the absolute binary path and required modules. If the user cannot find them, offer these checks for the user to run on the target:
 
 ```bash
-which vasp_std; command -v lmp orca gmx_mpi pw.x
+command -v vasp_std lmp orca gmx_mpi pw.x
 module avail 2>&1 | grep -i vasp
 ls /soft /opt/software /usr/local/apps 2>/dev/null
 ```
 
-If it is a remote machine, these are commands for the user to run there. Do
-not guess a path: a wrong `executable_path` fails at run time, long after
-setup looked successful.
+Do not run target-machine checks against the local machine or guess a remote path. A wrong `executable_path` fails at run time.
 
-Write into the existing block, keeping the first two lines:
+Edit the existing app block and preserve the two module lines:
 
 ```yaml
 vasp:
   polaris:
-    executable_path: "/soft/applications/vasp/6.4.2/bin/vasp_std"
+    executable_path: "/confirmed/absolute/path/to/vasp_std"
     environment_setup: |
       module purge
       module reset
-      module load PrgEnv-nvhpc
-      module load cray-libsci
+      module load confirmed_module
 ```
 
-`python` and `julia` have no `executable_path` — they use the interpreter from
-the environment. They still take an `environment_setup` block if the user
-needs modules loaded.
+Replace every example value with confirmed site values. `python` and `julia` have no `executable_path`. They use the interpreter from the activated environment and can still have `environment_setup` for modules or project settings.
 
----
+## Phase 7 - Verify and report
 
-## Phase 7 — Verify and report
-
-On the target machine:
+On the target, work outside the checkout with the chosen environment active. Set `CONFIG_PATH` to the reported config path and repeat the anchored scan:
 
 ```bash
-grep -cE '^[[:space:]]*executable_path: "/path/to/your/' <config_path>   # expect 0
-python -c "
+cd /tmp
+CONFIG_PATH="/scratch/myproject/config.yaml"
+grep -cE '^[[:space:]]*executable_path: "/path/to/your/' "$CONFIG_PATH"  # expect 0
+```
+
+Zero is expected for compiled apps. `python` and `julia` intentionally have no executable placeholder.
+
+Verify the selected config, apps, and activation states with the reported paths. Replace the example paths before running this Python:
+
+```python
 import yaml
 from parslbox.api import ParslBox
 from parslbox.commands.helpers.submit_helpers import summarize_python_env_setup
-p = ParslBox(config_path='<config_path>')
-print('config ok:', p.config_path)
-print('apps:', p.available_apps())
-cfg = yaml.safe_load(open(p.config_path))
-known = {s['name'] for s in ParslBox.available_systems()}
+
+config_path = "/scratch/myproject/config.yaml"
+db_path = "/scratch/myproject/job_database_pbx.db"
+pbx = ParslBox(config_path=config_path, db_path=db_path)
+print(pbx.available_apps())
+
+with open(config_path) as handle:
+    cfg = yaml.safe_load(handle)
+known = {s["name"] for s in ParslBox.available_systems()}
 for name in sorted(known & set(cfg)):
-    print(name, summarize_python_env_setup(cfg[name].get('pbx_python_env_setup'), name)['state'])
-"
-pbx ls
+    block = cfg[name].get("pbx_python_env_setup")
+    print(name, summarize_python_env_setup(block, name)["state"])
 ```
 
-Every system must print `configured`. `unconfigured` means Phase 4 was not
-finished for that system — the same check runs at `pbx qsub`/`pbx sbatch`
-time and warns there, but by then the job is already queued.
+The constructor requires an existing config and can initialize a missing database. Confirm both reported paths before running it. `available_apps()` reports built-in and custom apps from the selected config. Every selected system should print `configured`. An `unconfigured` result returns to Phase 4.
 
-For a config written for a **different** machine, none of this can be checked
-here. Give the user the copy command and tell them to run the checks above
-once they are there:
+Run `pbx ls` with `PBX_DB_PATH` and `PBX_CONFIG_PATH` set to the reported database and config files to confirm access. After successful direct submission, `pbx qsub` and `pbx sbatch` warn about an unconfigured block only after the job is queued. Globus authoring submission instead advises checking the HPC config.
+
+Local checks cannot validate a config written for another machine. Give the user their chosen copy method and ask them to run the checks on HPC. Before copying, confirm the destination directory exists and the user approves replacing any config there. An optional user-run example is:
 
 ```bash
-scp <config_path> <user>@<host>:~/.parslbox/config.yaml
+CONFIG_PATH="/scratch/myproject/config.yaml"
+REMOTE_USER="user"
+REMOTE_HOST="hpc.example.org"
+scp "$CONFIG_PATH" "${REMOTE_USER}@${REMOTE_HOST}:~/.parslbox/config.yaml"
 ```
 
-Final report:
+Report the config and database paths and name every unfilled value. For a confirmed project-local pair, show:
 
-- config path, database path
-- the env vars to export, as a block they can paste — and say to add it to
-  `~/.bashrc` (or equivalent) if this is not a one-off:
+```bash
+export PBX_CONFIG_PATH=/scratch/myproject
+export PBX_DB_PATH=/scratch/myproject
+```
 
-  ```bash
-  export PBX_CONFIG_PATH=/scratch/myproject
-  export PBX_DB_PATH=/scratch/myproject
-  ```
+Omit the block when default paths need no overrides. The user can choose to add these lines to their own shell profile for persistence. Do not edit that file.
 
-  Omit the block entirely when the config is at the default `~/.parslbox`;
-  nothing needs exporting there.
-- anything still unfilled, named explicitly
-- next step: `pbx add <dir> --app <app> --config <system>`, then `pbx qsub` or
-  `pbx sbatch`
+Offer the next commands as a placeholder-only synopsis, not a runnable command:
+
+```text
+pbx add JOB_DIR --app APP --config SYSTEM
+pbx qsub --config SYSTEM --job-name JOB --queue QUEUE --select SELECT --walltime WALLTIME
+pbx sbatch --config SYSTEM --job-name JOB --queue PARTITION --select NODES --walltime WALLTIME
+```
+
+`--project/-A` is optional when the site does not require an account. The other shown submission flags are required. See [docs/commands.md](docs/commands.md) for resource forms and routing.
+
+## Install the agent skills
+
+Reading this file directly needs no skill installation. The `/pbx-setup` slash command exists only after the harness discovers the installed skill and completes its documented restart or reload.
+
+The [skill installer](https://github.com/fbhuiyan2/parslbox/blob/develop/scripts/install-skills.sh) symlinks by default and supports `--list`, `--copy`, `--check`, `--uninstall`, `--harness claude,opencode`, and `--all`. It maps Claude to `~/.claude/skills/` and OpenCode to `~/.config/opencode/skills/`, and warns about possible duplicate loading from `~/.agents/skills/`. Confirm the directories scanned by the installed harness and keep skill names unique.

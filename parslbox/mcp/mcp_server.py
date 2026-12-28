@@ -195,9 +195,10 @@ def list_systems_and_apps() -> str:
         "different process. Before using any job tool against a project directory you "
         "have not already bound to, call this first. Every job tool reports the database "
         "it used on a `db:` line; if that line names the wrong project, call this.\n\n"
-        "Takes the project directory (or a .db file directly), resolving a local "
-        "project to its -local database. Refuses a database that does not exist "
-        "unless create is set. Reports the resolved paths and the job count."
+        "Takes the project directory or a .db file. A directory with .pbxlocal.yaml "
+        "or .pbxremote.yaml selects job_database_pbx-local.db. Refuses a missing "
+        "database unless create is set; create cannot override an invalid HPC "
+        "destination marker. Reports the resolved paths and the job count."
     ),
 )
 def use_database(params: UseDatabaseSchema) -> str:
@@ -387,6 +388,7 @@ def submit_pbs_job(params: QSubSchema) -> str:
     except Exception as e:
         return f"Exception occurred when submitting job. Exception: {e}"
 
+    warnings = [f"Warning: {note}" for note in status.get("warnings", [])]
     if status.get("success") is True:
         job_id = status.get("job_id", status.get("pbs_job_id", "UNKNOWN"))
         rundir = status.get("rundir", "UNKNOWN")
@@ -404,6 +406,7 @@ def submit_pbs_job(params: QSubSchema) -> str:
             lines.append(f"Resolved tags: {', '.join(resolved)}")
         if respawn_template:
             lines.append(f"Respawn template: {respawn_template} (chain auto-resubmits at walltime)")
+        lines += warnings
         lines += _remote_lines(status)
         lines += _app_summary_lines(status, "qdel")
         return "\n".join(lines)
@@ -414,6 +417,7 @@ def submit_pbs_job(params: QSubSchema) -> str:
             "Failed to submit job.\n"
             f"Error: {error_msg}\n"
             f"Run directory (if created): {rundir}"
+            + ("\n" + "\n".join(warnings) if warnings else "")
         )
 
 
@@ -445,6 +449,7 @@ def submit_slurm_job(params: SBatchSchema) -> str:
     except Exception as e:
         return f"Exception occurred when submitting SLURM job. Exception: {e}"
 
+    warnings = [f"Warning: {note}" for note in status.get("warnings", [])]
     if status.get("success") is True:
         job_id = status.get("job_id", status.get("slurm_job_id", "UNKNOWN"))
         rundir = status.get("rundir", "UNKNOWN")
@@ -462,6 +467,7 @@ def submit_slurm_job(params: SBatchSchema) -> str:
             lines.append(f"Resolved tags: {', '.join(resolved)}")
         if respawn_template:
             lines.append(f"Respawn template: {respawn_template} (chain auto-resubmits at walltime)")
+        lines += warnings
         lines += _remote_lines(status)
         lines += _app_summary_lines(status, "scancel")
         return "\n".join(lines)
@@ -472,6 +478,7 @@ def submit_slurm_job(params: SBatchSchema) -> str:
             "Failed to submit SLURM job.\n"
             f"Error: {error_msg}\n"
             f"Run directory (if created): {rundir}"
+            + ("\n" + "\n".join(warnings) if warnings else "")
         )
 
 
@@ -779,10 +786,12 @@ def get_jobs(params: GetJobsByIdsSchema) -> str:
     description=(
         "Create a local project: a directory whose ParslBox database stores remote paths, "
         "so jobs can be authored on this machine and run on a remote one.\n\n"
-        "Writes a database and a .pbxlocal.yaml, touches no network. Refuses if the "
-        "directory already holds a populated database with no project file, or if a "
-        "project exists in a parent directory (pass nested_ok to go ahead). Re-running "
-        "on an existing project reports it and changes nothing."
+        "Writes a database and a .pbxlocal.yaml without contacting Globus unless "
+        "verify is set. Refuses an HPC destination copy, an authoring marker away "
+        "from its recorded root, or a populated project database with no marker. "
+        "If a project exists in a parent directory, pass nested_ok to go ahead. "
+        "Re-running at the recorded authoring root reports the project without "
+        "changing its files."
     ),
 )
 def local_init(params: LocalInitSchema) -> str:
@@ -859,8 +868,6 @@ def local_status(params: LocalStatusSchema) -> str:
                      + (f"rooted at {root}" if root else "root not detected yet"))
     if remote.get("identity_ok") is False:
         lines.append("WARNING: the remote database belongs to a different project.")
-    if report.get("moved"):
-        lines.append(f"NOTE: project was created at {report['recorded_local_root']} and moved.")
     if report.get("recommendation"):
         lines.append(f"-> {report['recommendation']}")
     lines.append(report["export_line"])

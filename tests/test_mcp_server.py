@@ -281,7 +281,7 @@ class TestLocalInitSchema:
 
 
 class TestLocalToolRendering:
-    """The MCP renderers for pbx local.
+    """The MCP renderers for pbx remote.
 
     These had no tests, which is how a KeyError on a perfectly ordinary report
     shape survived: sync.status() returns early with an 'error' key and no

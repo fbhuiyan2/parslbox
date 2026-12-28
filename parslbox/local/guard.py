@@ -26,7 +26,7 @@ class SyncConflict(Exception):
     """The side about to be overwritten has changed since the last sync.
 
     `problem` is what is wrong and `remedy` is what to do about it, kept
-    apart because the way out depends on the command: `pbx local push` has a
+    apart because the way out depends on the command: `pbx remote push` has a
     --force flag of its own, `pbx qsub` does not.
     """
 

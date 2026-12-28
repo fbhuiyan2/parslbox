@@ -15,6 +15,7 @@ import yaml
 
 LOCAL_DB_NAME = "job_database_pbx-local.db"
 PROJECT_FILE = ".pbxlocal.yaml"
+REMOTE_PROJECT_FILE = ".pbxremote.yaml"
 
 REQUIRED_KEYS = ("created", "local_root", "remote_root")
 
@@ -94,9 +95,8 @@ class LocalProject:
 def load_project(directory) -> LocalProject:
     """Read .pbxlocal.yaml from `directory`.
 
-    The directory itself is the local root, not whatever the file records --
-    that way a project that was moved keeps translating paths correctly. The
-    recorded value is kept only so `pbx local status` can point out the move.
+    Keep the discovered and recorded roots separate so callers can diagnose
+    a moved project without silently adopting its new location.
     """
     directory = Path(directory)
     yaml_path = directory / PROJECT_FILE
@@ -104,8 +104,8 @@ def load_project(directory) -> LocalProject:
         raw = yaml.safe_load(yaml_path.read_text())
     except FileNotFoundError:
         raise ProjectFileError(f"No {PROJECT_FILE} in {directory}")
-    except yaml.YAMLError as e:
-        raise ProjectFileError(f"{yaml_path} is not valid YAML: {e}")
+    except (OSError, UnicodeError, yaml.YAMLError) as e:
+        raise ProjectFileError(f"Cannot read {yaml_path}: {e}") from e
 
     if not isinstance(raw, dict):
         raise ProjectFileError(f"{yaml_path} is empty or is not a mapping")
@@ -145,13 +145,86 @@ def save_project(project: LocalProject) -> Path:
     return project.yaml_path
 
 
+def _marker_present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _require_db_location(db_path: Path, root: str, marker: Path, role: str) -> None:
+    expected = Path(root) / LOCAL_DB_NAME
+    if not expected.is_absolute():
+        key = "local_root" if role == "authoring" else "remote_root"
+        raise ProjectFileError(f"{marker}: {key} must be an absolute path.")
+    try:
+        matches = db_path.name == LOCAL_DB_NAME and db_path.resolve() == expected.resolve()
+    except (OSError, RuntimeError) as e:
+        raise ProjectFileError(f"Cannot resolve database paths for {marker}: {e}") from e
+    if not matches:
+        raise ProjectFileError(
+            f"This is the {role} copy of a remote project, "
+            f"but the database location does not match {marker}.\n"
+            f"Expected DB: {expected}\nSelected DB: {db_path}"
+        )
+
+
+def validate_authoring_location(project: LocalProject, db_path: Path) -> None:
+    _require_db_location(db_path, project.recorded_local_root or str(project.local_root),
+                         project.yaml_path, "authoring")
+
+
+@dataclass(frozen=True)
+class RemoteProject:
+    db_path: Path
+    stray_marker: Optional[Path] = None
+
+    @property
+    def warning(self) -> Optional[str]:
+        if self.stray_marker is not None:
+            return (f"Ignoring stray authoring marker {self.stray_marker} on the HPC copy. "
+                    "Move or delete that file.")
+        return None
+
+    def authoring_error(self) -> ProjectFileError:
+        message = (f"{self.db_path} is the HPC copy of a remote project. "
+                   "Run 'pbx remote' from its authoring copy instead.")
+        return ProjectFileError(f"Warning: {self.warning}\n{message}" if self.warning else message)
+
+
+def find_remote_project(db_path) -> Optional[RemoteProject]:
+    """Validate the destination marker, if present, without creating a DB."""
+    from contextlib import closing
+    import sqlite3
+    from parslbox.local.guard import identity_of
+
+    db_path = Path(db_path)
+    marker = db_path.parent / REMOTE_PROJECT_FILE
+    if not _marker_present(marker):
+        return None
+    try:
+        data = yaml.safe_load(marker.read_text())
+    except (OSError, UnicodeError, yaml.YAMLError) as e:
+        raise ProjectFileError(f"Cannot read {marker}: {e}") from e
+    if (not isinstance(data, dict) or any(not isinstance(data.get(k), str) or not data[k]
+                                         for k in REQUIRED_KEYS)):
+        raise ProjectFileError(f"{marker} must contain created, local_root and remote_root.")
+    if not Path(data["local_root"]).is_absolute():
+        raise ProjectFileError(f"{marker}: local_root must be an absolute path.")
+    _require_db_location(db_path, data["remote_root"], marker, "destination")
+    try:
+        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as con:
+            found = con.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error as e:
+        raise ProjectFileError(f"Cannot validate {marker} against {db_path}: {e}") from e
+    if found != identity_of(data["created"]):
+        raise ProjectFileError(f"{marker} does not match the project identity of {db_path}.")
+    authoring_marker = db_path.parent / PROJECT_FILE
+    return RemoteProject(db_path, authoring_marker if _marker_present(authoring_marker) else None)
+
+
 def check_db_name(db_path) -> bool:
     """True if `db_path` is a local project's database, False if no project.
 
-    One stat: .pbxlocal.yaml either sits beside the database or it does not.
-    No directory walk -- PBX_DB_PATH already says which database is in use.
-    The YAML is not read, so every command can afford this before it opens
-    or creates anything.
+    Only check for marker files beside the DB, without reading their contents.
+    A destination marker takes precedence and requires the same DB filename.
 
     Raises:
         WrongDatabaseName: the directory is a local project but the resolved
@@ -164,17 +237,19 @@ def check_db_name(db_path) -> bool:
         return False
     db_path = Path(db_path)
     directory = db_path.parent
-    if not (directory / PROJECT_FILE).is_file():
+    destination = _marker_present(directory / REMOTE_PROJECT_FILE)
+    if not destination and not _marker_present(directory / PROJECT_FILE):
         return False
     if db_path.name != LOCAL_DB_NAME:
+        role = "an HPC destination" if destination else "a local project"
         raise WrongDatabaseName(
-            f"{directory} is a local project, but PBX_DB_PATH resolves to\n"
+            f"{directory} is {role}, but PBX_DB_PATH resolves to\n"
             f"    {db_path}\n"
-            f"A local project's database is {LOCAL_DB_NAME}. Inside a local "
-            f"project, PBX_DB_PATH must name the file:\n"
+            f"This project's database is {LOCAL_DB_NAME}. "
+            f"PBX_DB_PATH must name the file:\n"
             f'    export PBX_DB_PATH="{directory / LOCAL_DB_NAME}"'
         )
-    return True
+    return not destination
 
 
 def resolve_db_path(path) -> Path:
@@ -195,7 +270,7 @@ def resolve_db_path(path) -> Path:
     resolved = path_utils.require_absolute("path", path)
     if resolved.suffix == ".db":
         return resolved
-    if (resolved / PROJECT_FILE).is_file():
+    if any(_marker_present(resolved / name) for name in (PROJECT_FILE, REMOTE_PROJECT_FILE)):
         return resolved / LOCAL_DB_NAME
     return resolved / "job_database_pbx.db"
 
@@ -209,13 +284,15 @@ def find_project(db_path) -> Optional[LocalProject]:
     """
     if not check_db_name(db_path):
         return None
-    return load_project(Path(db_path).parent)
+    project = load_project(Path(db_path).parent)
+    validate_authoring_location(project, Path(db_path))
+    return project
 
 
 def find_parent_project(directory) -> Optional[Path]:
     """Look for a project in the directories above `directory`.
 
-    Only `pbx local init` calls this, and only to point out nesting before
+    Only `pbx remote init` calls this, and only to point out nesting before
     creating a project inside another one. It stats one file per ancestor and
     never descends, so the cost is the depth of the path regardless of how
     many sibling directories exist.
@@ -256,7 +333,7 @@ def count_rows(db_path) -> int:
 
 
 def inspect_directory(directory) -> Dict[str, Any]:
-    """Report what `pbx local init` would find, changing nothing.
+    """Report what `pbx remote init` would find, changing nothing.
 
     Everything reported is about this directory alone. Parent directories are
     checked for a project file and nothing else -- a database sitting in a
@@ -265,6 +342,11 @@ def inspect_directory(directory) -> Dict[str, Any]:
     directory = Path(directory).absolute()
     db_path = directory / LOCAL_DB_NAME
     yaml_path = directory / PROJECT_FILE
+    destination = find_remote_project(db_path)
+    if destination is not None:
+        raise destination.authoring_error()
+    if _marker_present(yaml_path):
+        validate_authoring_location(load_project(directory), db_path)
     db_exists = db_path.is_file()
     return {
         "directory": directory,
@@ -307,7 +389,7 @@ def init_project(
             raise ProjectFileError(
                 f"{directory / PROJECT_FILE} exists but {LOCAL_DB_NAME} does not.\n"
                 f"The project is half-deleted. Remove the project file and run "
-                f"'pbx local init' again:\n    rm {directory / PROJECT_FILE}"
+                f"'pbx remote init' again:\n    rm {directory / PROJECT_FILE}"
             )
         return {
             "action": "existing",

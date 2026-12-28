@@ -1,239 +1,101 @@
-# ParslBox Resource Manager (Updated)
+# ParslBox resource manager
 
-Concise reference to the Resource Manager architecture, key concepts, and MPI command generation strategy.
+The resource manager assigns nodes, CPU cores, and GPUs, then builds the MPI launch prefix for each job. Single-node jobs can share resources. Multi-node jobs receive exclusive nodes.
 
-## Scope and Goals
+## Core modules
 
-- Allocate and track nodes, CPUs, and GPUs across HPC systems.
-- Support sub-node sharing for single-node jobs, exclusive nodes for multi-node jobs.
-- Provide deterministic per-rank resource assignments for sub-node CPU/GPU jobs.
-- Generate MPI command lines consistently with modular overrides where needed.
+- `models.py` defines `NodeResource`, `JobResourceSpec`, and `ResourceAssignment`. The latter stores per-rank GPU and CPU assignments, hostnames, and environment exports.
+- `resource_manager.py` initializes nodes, assigns resources, manages the backlog, and tracks node health.
+- `rank_distribution.py` defines how GPUs and cores are divided among ranks. Scheduler placement and `pbx info` previews use the same code.
+- `cpu_affinity.py` optionally prefers cores in a GPU's affinity group. Affinity strings use colon-separated groups of comma-separated ranges, such as `"0-15,128-143:16-31,144-159"`.
+- `mpi_config.py` loads system and app MPI settings. `mpi_command_builder.py` constructs OpenMPI, MPICH, and srun commands.
 
-## Core Modules
+## Job types and rank distribution
 
-- `models.py`
-  - `NodeResource`: tracks per-node GPUs, CPU cores, occupancy, and health.
-  - `JobResourceSpec`: job requirements; detects job type (`subnode_cpu`, `subnode_gpu`, `fullnode_cpu`, `fullnode_gpu`).
-  - `ResourceAssignment`: per-rank GPU/CPU assignments, hostnames, environment exports.
+`JobResourceSpec.detect_job_type(system_config)` returns:
 
-- `resource_manager.py`
-  - `ResourceManager`: initializes nodes, assigns resources based on job type, manages backlog and health.
-  - Design decisions:
-    - Single-node sub-node jobs can share nodes.
-    - Multi-node jobs get exclusive nodes (no sharing).
-    - Single-node CPU jobs use `node_occupancy` to determine core count.
-    - GPU jobs assign ranks to GPUs via `rank_distribution.py` (sharing allowed); also assign CPU cores with optional affinity.
-
-- `cpu_affinity.py`
-  - `CPUAffinityManager`: optional affinity for CPU selection per GPU.
-  - Format: `"list:group1:group2:..."`, with groups defined by comma-separated ranges (e.g., `"0-15,128-143:16-31,144-159"`).
-  - If affinity is present, prefer cores in the GPU's affinity group; otherwise fall back to available cores.
-
-- `mpi_launcher.py`
-  - `MPICommandBuilder`: modular MPI flag construction for `mpirun`, `mpiexec`, `srun`.
-  - Rankfile generation:
-    - OpenMPI: `rank <global_rank>=<hostname> slot=<cpu_cores>`
-    - MPICH: `<rank> <host_index> <cpu_cores>`
-  - GPU wrappers export `CUDA_VISIBLE_DEVICES` and `ZE_AFFINITY_MASK` (and related env) per rank.
-
-## Key Assumptions
-
-- Every rank gets at least one GPU (GPU jobs) and at least one core, as long as
-  the node has one to give. Ranks may outnumber either; see *Rank distribution*.
-- Cores per GPU (balanced CPU distribution) = `(CORES_PER_NODE - len(EXCLUDE_CORES)) // GPUS_PER_NODE`.
-- Sub-node CPU jobs: per-rank core sets assigned explicitly and bound via rankfile or `--cpu-bind list` (depending on launcher).
-- Full-node CPU jobs: per-rank core sets assigned explicitly, same as sub-node.
-- Multi-node jobs require completely free nodes.
-
-## Rank distribution
-
-`rank_distribution.py` is the single definition of how a node's GPUs and cores
-are split across the ranks placed on it. Both the scheduler and the `pbx info`
-command preview call it, so a preview cannot describe a placement the
-scheduler would not produce.
-
-- `ranks <= GPUs`: GPUs are blocked out between ranks, remainder first, so no
-  allocated GPU is left unmapped.
-- `ranks > GPUs`: ranks round-robin over the GPUs, one each, and the ranks
-  sharing a GPU share that GPU's core block. Several ranks per GPU is a
-  supported configuration (LAMMPS and GROMACS both use it).
-- `ranks <= cores` (CPU-only): disjoint contiguous core blocks, remainder to
-  the leading ranks.
-- `ranks > cores` (CPU-only): every rank is given the whole owned set instead
-  of one shared core, so the kernel can balance them. The set is still only
-  what the job owns, so concurrent jobs stay isolated.
-
-That last rule describes the **assignment**. Whether it reaches the launch
-line depends on `cpu_bind_method`, because not every form can express a set:
-
-| `cpu_bind_method` | oversubscribed CPU job gets |
+| Type | Condition |
 |---|---|
-| `rankfile`, `list` | the whole owned set per rank, as assigned |
-| srun (any method, sub-node) | `--cpu-bind=mask_cpu`, the whole set per rank |
-| `depth` | one exclusive core per rank — the set is **not** expressible |
-| `depth <N>` | N cores per rank, as configured, regardless of the assignment |
-| `cores`, `threads` | one core per rank; srun only, and unreachable via `pbx add` |
-| `none` | no binding at all — ranks float over the whole node |
+| `subnode_cpu` | One node and `node_occupancy < 1.0` |
+| `subnode_gpu` | One node and fewer GPUs than the system provides |
+| `fullnode_cpu` | Full-node CPU or multi-node CPU |
+| `fullnode_gpu` | Full-node GPU or multi-node GPU |
 
-So on a `depth` system (crux) an oversubscribed CPU job still gets a
-one-exclusive-core-per-rank binding (`--depth 1`, `PE=1`, `--cpus-per-task 1`)
-rather than the shared set. With more ranks than cores the ranks necessarily
-stack onto the low-numbered cores and the rest of the owned set goes unused.
-srun has no `list` binding at all: its only per-task CPU forms
-are `map_cpu` (one cpu id per task) and `mask_cpu` (one bitmask per task), so
-`list` and `rankfile` both translate to `mask_cpu` there, built from node 0
-because SLURM applies the same mapping to every node.
+Multi-node jobs require completely free nodes and use `node_occupancy = 1.0`. CPU occupancy controls the cores owned by a single-node CPU job. GPU jobs also receive CPU blocks, with affinity preferred when configured.
 
-`ranks_per_node` is capped at `pbx add` time by hardware threads
-(`CORES_PER_NODE - EXCLUDE_CORES`); `pbx update` does not re-check it.
-Exceeding the job's own GPUs or cores warns rather than failing. A GPU count
-that does not divide evenly into the rank count also warns: the blocks then
-differ in size, and an app taking one GPU-count for every rank (LAMMPS
-`-k on g N`) can only use the smallest.
+Rank assignment follows these rules:
 
-## Job Type Detection
+- With no more ranks than GPUs, GPUs are distributed in blocks, remainder first.
+- With more ranks than GPUs, ranks round-robin over GPUs and share the corresponding CPU block.
+- CPU-only ranks receive disjoint contiguous core blocks when cores are sufficient.
+- When CPU ranks outnumber cores, each rank receives the whole owned set in the assignment. The launch binding may not be able to express that set.
 
-`JobResourceSpec.detect_job_type(system_config)` returns one of:
-- `subnode_cpu`: single-node, `node_occupancy < 1.0`.
-- `subnode_gpu`: single-node, GPU count less than GPUs per node.
-- `fullnode_cpu`: single-node full occupancy or multi-node CPU-only.
-- `fullnode_gpu`: single-node all GPUs or multi-node GPU jobs.
+`ranks_per_node` is capped by usable hardware threads at `pbx add`. `pbx update` does not repeat that cap. Exceeding the job's GPUs or cores produces a warning rather than a failure. Uneven GPU blocks also produce a warning because an app using one GPU count for every rank can only use the smallest block.
 
-This classification drives both resource allocation and MPI binding strategy.
+For oversubscribed CPU jobs, `rankfile` and `list` can represent the assigned set. srun uses `mask_cpu`. `depth` expresses exclusive cores per rank instead, and `depth <N>` uses the configured N. `cores` and `threads` are srun-native methods. `none` adds no explicit binding in the normal configured path, but sub-node srun still applies `mask_cpu`.
 
-## MPI Command Generation Strategy
+## MPI command generation
 
-MPI flags are built modularly and then optionally filtered/extended by overrides.
+`MPICommandBuilder` starts with the launcher and rank layout, adds configured binding and host options, applies `disable` and `add`, and appends a GPU wrapper when enabled for OpenMPI or MPICH. srun uses native SLURM binding instead of a wrapper.
 
-### mpirun (OpenMPI)
-- Common flags:
-  - Process count: `-np <total_ranks>`
-  - Hostlist: `-H <host1,host2,...>`
-- Full-node CPU jobs:
-  - `--map-by core:PE=<cores_per_rank> --bind-to core`
-  - MPI manages core distribution (no rankfile).
-- Sub-node CPU jobs and any GPU job:
-  - Use rankfile-based CPU binding: `--map-by rankfile:file=<openmpi_rankfile>`
-  - GPU jobs additionally use a wrapper script to set per-rank GPU env:
-    - `CUDA_VISIBLE_DEVICES=<gpu_id>`
-    - `ZE_AFFINITY_MASK="<gpu_id>.0"` and related Intel GPU env
+| Backend | Base layout and binding behavior |
+|---|---|
+| OpenMPI `mpirun` | `-np <total_ranks>`. The default `cpu_bind_method: none` adds `--map-by ppr:<ranks_per_node>:node`. `rankfile` and `list` generate a rankfile and use `--map-by rankfile:file=...`. `depth` uses `--map-by core:PE=N --bind-to core`. `use_hostlist` adds `-H`. |
+| MPICH `mpiexec` | `-n <total_ranks> --ppn <ranks_per_node>`. `list` uses `--cpu-bind list:...`, `rankfile` uses `--rankfile`, and `depth` uses `--cpu-bind depth --depth N`. `use_hostlist` adds `-hosts`. |
+| SLURM `srun` | `-N <nodes> -n <total_ranks> --ntasks-per-node <ranks_per_node>` and `--overlap`. Sub-node jobs use `--cpus-per-task` with `mask_cpu`. GPU jobs use `--gpus-per-node` and assignment-derived `map_gpu` or `mask_gpu`. `use_hostlist` adds `--nodelist`. |
 
-### mpiexec (MPICH)
-- Common flags:
-  - Process count: `-n <total_ranks>`
-- Single-node jobs:
-  - `-host <hostname>`
-  - Sub-node CPU: `--cpu-bind list:<core_sets_per_rank>`
-  - GPU jobs: same as above plus a GPU wrapper script; avoid `--gpu-bind`.
-- Multi-node full-node CPU jobs:
-  - `-ppn <ranks_per_node> -hosts <hostlist> --depth <cores_per_rank> --cpu-bind depth`
-- Multi-node sub-node or GPU jobs:
-  - Use rankfile for CPU binding: `--rankfile <mpich_rankfile>`
-  - GPU jobs add wrapper script for GPU env.
+Rankfiles contain per-rank host and CPU-slot information. GPU wrappers for OpenMPI and MPICH export per-rank visibility variables, including `CUDA_VISIBLE_DEVICES` and, where applicable, `ZE_AFFINITY_MASK`.
 
-### srun (SLURM)
-- Basic layout:
-  - `-N <nodes> -n <total_ranks> --ntasks-per-node <ranks_per_node>`
-- CPU binding (full/multi-node): `--cpus-per-task <cores_per_rank> --cpu-bind=cores` (or `threads`)
-- CPU binding (sub-node): `--cpu-bind=mask_cpu:<hex_bitmask>` from pbx-assigned core IDs
-- GPU binding (full/multi-node): `--gpus-per-node=<N> --gpu-bind=map_gpu:0,1,...,N-1` (1 GPU/rank) or `--gpu-bind=mask_gpu:<hex>` (multi-GPU/rank)
-- GPU binding (sub-node): `--gpu-bind=map_gpu:<pbx_assigned_gpu_ids>` with explicit IDs from resource manager
-- Sub-node jobs: `--overlap` for concurrent step execution
-- No GPU wrapper scripts — SLURM handles GPU binding natively
+For non-srun single-node GPU assignments, `ResourceAssignment.get_env_vars()` exports the distinct assigned GPU IDs through `CUDA_VISIBLE_DEVICES` and `ZE_AFFINITY_MASK`. Tile mode formats the Intel value as `physical.tile`. The method returns no GPU environment variables for srun or multi-node assignments.
 
-**SLURM sub-node allocations (untested).** On Perlmutter the batch job always
-holds the whole node, and three things in pbx rely on that:
-- the sub-node srun GPU path adds `--gpus-per-node=<GPUS_PER_NODE>`, a system
-  constant;
-- cores are numbered 0 up to `CORES_PER_NODE`, whatever cores the job was
-  actually given (`ResourceManager._initialize_nodes`);
-- CPU configs start `MAX_WORKERS_PER_NODE * nodes` workers regardless of the
-  cores held.
+### SLURM sub-node allocations (untested)
 
-On a shared-node system (Kestrel, Anvil, Delta, Expanse, Bridges-2, Midway3;
-this covers the GPU partitions and the shared CPU partitions such as
-Kestrel/Anvil/Expanse `shared` and Bridges-2 `RM-shared`) a batch job may hold
-fewer GPUs and a different set of cores than the node has, so these may not
-match what SLURM gave the job. Whether `map_gpu` ids are relative to the job's
-GPUs also depends on the site's `ConstrainDevices` setting. Use whole-node
-allocations until this has been checked on a real system.
+The srun sub-node path assumes whole-node batch allocations in several places. It uses the system's `GPUS_PER_NODE`, numbers cores from zero through `CORES_PER_NODE`, and starts CPU workers from `MAX_WORKERS_PER_NODE * nodes` rather than the cores held by the batch.
 
-## Overrides (Minimal and Intuitive)
+Shared-node systems can instead provide fewer GPUs and a different core set. On Kestrel, Anvil, Delta, Expanse, Bridges-2, and Midway3, the site's `ConstrainDevices` setting affects interpretation of GPU IDs, not CPU partitions. Validate both the visible GPUs and the core set for shared allocations. Use whole-node allocations until the target system has been checked.
 
-Apps may provide simple overrides in `config.yaml` to disable or add flags. If no overrides are present, defaults apply.
+## Overrides
 
-Example (YAML):
+MPI settings live under `<system>.mpi` and `<app>.<system>.mpi`, not `mpi_overrides`. App values take precedence over system values, which take precedence over system-class and backend defaults. Scalar values replace lower-priority values. An app's `disable` or `add` list replaces the corresponding lower-priority list.
+
 ```yaml
+sophia:
+  mpi:
+    backend: openmpi
+    cpu_bind_method: rankfile
+    use_gpu_wrapper: true
+    use_hostlist: true
+    disable: ["-H"]
+    add: ["--bind-to core"]
+
 vasp:
   sophia:
     executable_path: "/path/to/vasp_gpu"
-    environment_setup: |
-      module load vasp_env
-    mpi_overrides:
-      disable: ["rankfile", "-H"]   # remove rankfile-related flags and hostlist flag
-      # add: ["--bind-to cores"]    # optional: add exact flags
+    mpi:
+      cpu_bind_method: depth
+      add: ["--map-by core:PE={cores_per_rank}"]
 ```
 
-Rules:
-- `disable`: accepts substrings (e.g., `"rankfile"`) or exact flags (e.g., `"--rankfile"`, `"-H"`). If matched, the flag and its argument (if present) are removed.
-  - Special value `"gpu-wrapper"`: disables the GPU wrapper script entirely (useful when the application handles GPU assignment internally).
-- `add`: list of full flag strings to append; each item is split on spaces to preserve flag-argument pairs. Supports template variables (see below).
-- Absent or empty `mpi_overrides` means no changes to defaults.
+Other supported keys include `mpi_cmd`, `use_hostlist_slots`, `use_short_hostnames`, and `env_setup`. `env_setup` runs before the app's `environment_setup`.
 
-### Template Variables in `add`
+`disable` accepts exact flags or substrings. Matching removes the flag and its following value when present. The special value `gpu-wrapper` suppresses the wrapper. `add` appends items after template substitution and splits each item on spaces.
 
-The `add` list supports template variables that are substituted at runtime:
+Template variables are `{rankfile_path}`, `{wrapper_path}`, `{hostlist}`, `{total_ranks}`, `{ranks_per_node}`, and `{cores_per_rank}`. Rankfiles and wrappers are generated on demand when their variables are used.
 
-| Variable | Description |
-|----------|-------------|
-| `{rankfile_path}` | Path to the generated rankfile |
-| `{wrapper_path}` | Path to the GPU wrapper script |
-| `{hostlist}` | Comma-separated list of hostnames |
-| `{total_ranks}` | Total number of MPI ranks |
+For example, an OpenMPI 4.x configuration can replace the default rankfile mapping:
 
-Example: OpenMPI 4.x compatibility (uses `--rankfile` instead of `--map-by rankfile:file=...`):
 ```yaml
 lammps:
   lcrc-swing:
-    executable_path: "/path/to/lmp"
-    environment_setup: |
-      module load openmpi
-    mpi_overrides:
-      disable: ["--map-by"]                    # Remove OpenMPI 5.x style rankfile flag
-      add: ["--rankfile {rankfile_path}"]      # Add OpenMPI 4.x style rankfile flag
+    mpi:
+      disable: ["--map-by"]
+      add: ["--rankfile {rankfile_path}"]
 ```
 
-Example: Disable GPU wrapper (let application handle GPU assignment internally):
-```yaml
-lammps:
-  lcrc-swing:
-    executable_path: "/path/to/lmp"
-    environment_setup: |
-      module load openmpi
-    mpi_overrides:
-      disable: ["gpu-wrapper"]                 # Disable GPU wrapper script
-      add: ["--map-by rankfile:file={rankfile_path}:OVERSUBSCRIBE"]
-```
+Check the resulting command with `pbx info <ids> --cmdline <system>` before submitting a site-specific override.
 
-## Environment Exports for GPU Jobs
+## Node health
 
-- Single-node GPU jobs: `ResourceAssignment.get_env_vars()` aggregates all GPU IDs on the node:
-  - `CUDA_VISIBLE_DEVICES="id1,id2,..."` and `ZE_AFFINITY_MASK="id1,id2,..."`.
-- Multi-node GPU jobs: per-rank GPU env is set via wrapper scripts during MPI execution.
+Node health escalation counts distinct job IDs with node-suspicious errors, not consecutive failure events. Job-specific or unrecognized errors do not count against a node. One job cannot suspect or quarantine a node by itself, even when it spans several nodes or is retried.
 
-## Fault Tolerance (Brief)
-
-Nodes track health and can be quarantined after consecutive failures. Resource freeing updates health state via:
-- `free_resources_with_health_check(job_id, job_succeeded, error_message)`
-
-System-level summaries are available for recovery and scheduling decisions.
-
-## Summary
-
-- Deterministic per-rank assignments for sub-node CPU/GPU jobs.
-- Exclusive nodes for multi-node jobs.
-- MPI command lines built modularly; binding differs by job type:
-  - Full-node CPU (mpirun): `--map-by core:PE=N --bind-to core`
-  - Sub-node CPU/GPU (mpirun): rankfile + GPU wrapper (for GPU)
-  - mpiexec uses `--cpu-bind list` (single-node sub-node), `--rankfile` (multi-node sub-node/GPU), and a GPU wrapper (no `--gpu-bind`).
-- Simple, opt-in overrides (`disable`, `add`) per app/system to handle site-specific MPI constraints.
+The default tracker marks a node `SUSPECTED` at two distinct failing jobs and `QUARANTINED` at four. System configs can override the threshold and quarantine duration. `free_resources_with_health_check(job_id, job_succeeded, error_message)` records the outcome before freeing resources. `get_node_health_summary()` reports node and system health for recovery and scheduling decisions.

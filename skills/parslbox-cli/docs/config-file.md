@@ -1,51 +1,34 @@
 # The ParslBox config file
 
-`config.yaml` holds per-system and per-app settings: scheduler templates, the
-environment that makes `pbx` available inside a batch job, executable paths,
-and MPI defaults. It does **not** hold pbx's own environment variables
-(`PBX_CONFIG_PATH`, `PBX_DB_PATH`, `PBX_RUN_DELAY`) — those are shell
-variables.
+`config.yaml` holds scheduler templates, system and app environments, executable paths, and MPI defaults. Shell variables such as `PBX_CONFIG_PATH`, `PBX_DB_PATH`, and `PBX_RUN_DELAY` do not belong in this file.
 
-Create one with `pbx config` (interactive) or `ParslBox.create_config(...)`
-(programmatic). Both write the same file.
+Create a config with `pbx config` or `ParslBox.create_config(...)`. Both use the same generator.
 
----
+## Config and database locations
 
-## Where it lives, and where the database lives
-
-| | Config | Database |
+| Setting | Config | Database |
 |---|---|---|
 | Default | `~/.parslbox/config.yaml` | `~/.parslbox/job_database_pbx.db` |
-| Override | `PBX_CONFIG_PATH` (dir or file) | `PBX_DB_PATH` (dir or file) |
+| Override | `PBX_CONFIG_PATH`, directory or file | `PBX_DB_PATH`, directory or file |
 
-**The database does not follow the config.** Creating a config in
-`/scratch/myproject` still initializes the database at `PBX_DB_PATH`, or in
-`~/.parslbox` when that is unset. If you want a project-local database, set
-`PBX_DB_PATH` as well:
+The database does not follow the config. Creating `/scratch/myproject/config.yaml` still initializes the database at `PBX_DB_PATH`, or under `~/.parslbox` when that variable is unset. Set both for a project-local pair:
 
 ```bash
 export PBX_CONFIG_PATH=/scratch/myproject
 export PBX_DB_PATH=/scratch/myproject
 ```
 
-Both must be absolute paths. A module-level constant captures them at import,
-so changing them mid-process has no effect — pass `config_path=` / `db_path=`
-to `ParslBox()` instead.
+Both paths must be absolute. Python reads the environment defaults at import time. Later environment changes do not rebind an existing `ParslBox` instance, so pass `config_path=` and `db_path=` explicitly when one process uses multiple projects.
 
----
+## Fill the generated placeholders
 
-## What a freshly generated config leaves blank
+A fresh config is a scaffold. Three settings need attention.
 
-`pbx config` writes a scaffold, not a finished config. Three things are
-placeholders, and the first one is fatal.
+### 1. `<system>.pbx_python_env_setup`
 
-### 1. `<system>.pbx_python_env_setup` — required
+The block makes `pbx` available on the compute node. The generated `submit.sh` places it before the exported `PBX_*` variables and the final `exec pbx run`.
 
-Shell commands that make the `pbx` command available on the compute node.
-They are substituted into the generated `submit.sh` ahead of the final
-`exec pbx run` (the exported `PBX_*` variables sit between the two).
-
-Generated with a module reset and nothing else:
+The generator writes only a module reset and comments:
 
 ```yaml
 polaris:
@@ -53,15 +36,9 @@ polaris:
     module purge
     module reset
     # Add your module load and conda activate commands here
-    # Example:
-    # module load conda
-    # conda activate your_env
 ```
 
-**Leave it as-is and your batch job dies with `pbx: command not found`** — the
-scheduler starts the job, the script reaches `exec pbx run`, and there is no
-`pbx` on `PATH`. Fill it with whatever activates the environment you installed
-parslbox into on that machine, keeping the reset at the top:
+Leaving it unchanged can leave `pbx` off `PATH` at `exec pbx run`, causing `pbx: command not found` unless the allocation already provides `pbx` another way. Add the target machine's activation commands or otherwise ensure `pbx` is on `PATH`:
 
 ```yaml
 polaris:
@@ -72,21 +49,15 @@ polaris:
     conda activate parslbox
 ```
 
-`qsub`/`sbatch` warn right after submitting if this block still has no command
-that activates anything, and print the `qdel`/`scancel` line so you can kill
-the job before it reaches the front of the queue. It is a warning, not a
-refusal — there is no flag to silence it.
+After successful direct submission, `qsub` and `sbatch` warn when this block has no activation command and print the cancellation command. Globus authoring submission instead advises checking app executables and environment blocks in the HPC `config.yaml`. The warning does not refuse submission and cannot be silenced with a flag.
 
-**Do not rely on the scheduler to carry your login environment in** (PBS `-V`,
-SLURM `--export=ALL`). The job's own shell init runs *after* the inherited
-copy is applied, so a site's default modules can reassert themselves on top of
-it and reorder `PATH`. Commands in this block run last, just before
-`exec pbx run`, which is why they win.
+Do not rely on PBS `-V` or SLURM `--export=ALL` to preserve the login environment. Site shell initialization can change modules and `PATH` after inheritance. The block runs later, immediately before `exec pbx run`.
 
-This is per system, and it describes the **target** machine. A config written
-on a laptop for Polaris must carry Polaris's activation commands.
+Configure each target system separately. A config written on a laptop for Polaris needs Polaris activation commands, not the laptop's.
 
-### 2. `<app>.<system>.executable_path` — required for compiled apps
+### 2. `<app>.<system>.executable_path`
+
+Compiled apps need the absolute binary path on each target system:
 
 ```yaml
 vasp:
@@ -94,58 +65,41 @@ vasp:
     executable_path: "/path/to/your/vasp/executable/on/polaris"
 ```
 
-Replace with the absolute path to the binary on that system. `python` and
-`julia` have no `executable_path` — they use the interpreter from the
-environment.
+`python` and `julia` have no `executable_path`. They use the interpreter from the activated environment.
 
-### 3. `<app>.<system>.environment_setup` — usually needed
+### 3. `<app>.<system>.environment_setup`
 
-Shell commands run on the compute node before the application launches.
-Generated with `module purge` / `module reset` already active:
+The `environment_setup` commands run on the compute node before the application. Keep the generated module reset and add app-specific commands below it:
 
 ```yaml
 vasp:
   polaris:
     environment_setup: |
-      # Start with purge & reset so worker subprocesses
-      # get a clean module environment (avoids subtle errors).
       module purge
       module reset
-      # Add app-specific environment setup below
-      # module load ...
+      module load your_vasp_module
 ```
 
-**Keep `module purge` and `module reset` at the top** and add the app's
-module loads below them. The purge/reset pair gives worker subprocesses a
-clean module environment; dropping it causes subtle, hard-to-trace failures.
+The reset gives worker subprocesses a consistent module environment. App setup runs before the app-specific setup returned by `get_additional_setup()`, so apps that force variables such as `OMP_NUM_THREADS=1` can override values set here.
 
----
+## Find unfilled values
 
-## Finding what is still blank
-
-Every unfilled executable path contains the literal string `/path/to/your/`.
-Anchor the pattern to a real (uncommented) key — the generated file also
-carries a commented example-app template containing the same string:
+Every generated executable placeholder contains `/path/to/your/`. Anchor the search to a live key because the commented example-app template contains the same string:
 
 ```bash
 grep -nE '^[[:space:]]*executable_path: "/path/to/your/' ~/.parslbox/config.yaml
 ```
 
-An unfilled `pbx_python_env_setup` block has no live line beyond
-`module purge` / `module reset` — which is exactly what the submit-time
-warning checks.
-
----
+An unfilled `pbx_python_env_setup` block has no live activation command beyond `module purge` and `module reset`. The direct-submit warning checks for an unfilled block.
 
 ## Other keys
 
 | Key | Scope | Purpose |
 |---|---|---|
-| `schedulers.pbs.template` / `schedulers.slurm.template` | global | The batch script skeleton. `{...}` fields are filled at submit time. |
-| `<system>.sched_opts` | system | Extra scheduler directives (filesystems, placement, mail). Overridable per run with `--sched-opts`. |
-| `<system>.mpi` | system | MPI backend defaults — `cpu_bind_method`, `use_gpu_wrapper`, `add`, `disable`. |
-| `<app>.<system>.mpi` | app | Per-app override of the system MPI settings. |
-| `custom_apps` | global | Register an app class of your own. See [apps.md](apps.md). |
+| `schedulers.pbs.template` / `schedulers.slurm.template` | Global | Batch script skeleton. Braced fields are filled at submission. |
+| `<system>.sched_opts` | System | Additional scheduler directives. `--sched-opts` overrides them per run. |
+| `<system>.mpi` | System | MPI defaults, including `backend`, `cpu_bind_method`, `use_gpu_wrapper`, `disable`, `add`, and `env_setup`. |
+| `<app>.<system>.mpi` | App and system | Overrides the system MPI mapping. App values take precedence. |
+| `custom_apps` | Global | Register custom app classes. See [apps.md](apps.md#custom-apps). |
 
-Full MPI and `sched_opts` reference is written into the generated file as
-comments.
+The generated file includes commented MPI and scheduler examples. See [the resource-manager reference](https://github.com/fbhuiyan2/parslbox/blob/develop/parslbox/resource_manager/README.md#overrides) for `disable`, `add`, and their template variables.
