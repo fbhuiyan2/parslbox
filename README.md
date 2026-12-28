@@ -9,8 +9,8 @@
 ▒▒▒▒▒         ▒▒▒▒▒▒▒▒ ▒▒▒▒▒     ▒▒▒▒▒▒  ▒▒▒▒▒ ▒▒▒▒▒▒▒▒▒▒▒   ▒▒▒▒▒▒  ▒▒▒▒▒ ▒▒▒▒▒
 ```
 
-- **SC26 workshop paper:** [Read the published paper in the IEEE Computer Society proceedings](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100b051/2lkuEJhkUuc).
-- **SC26 research poster:** [View the poster in the official conference program](https://sc26.conference-program.com/presentation/?id=rpost190&sess=sess313).
+- **The ParslBox paper is now published in the SC26 proceedings!** [Read the paper](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100b051/2lkuEJhkUuc).
+- For a quick visual overview, check out the [ParslBox poster from SC26](https://sc26.conference-program.com/presentation/?id=rpost190&sess=sess313).
 
 ParslBox manages multi-application workflows on PBS and SLURM clusters. It registers job directories in SQLite, packs them onto an allocation, tracks dependencies and status, and provides a CLI (`pbx`), a Python API, and an MCP server.
 
