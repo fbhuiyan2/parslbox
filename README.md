@@ -28,12 +28,12 @@ The agent reads [`AGENTS.md`](AGENTS.md), then follows [`skills/pbx-setup/SKILL.
 
 ## Highlights
 
-- **Persistent job database:** SQLite stores paths, resources, dependencies, tags, and status across sessions. `PBX_DB_PATH` selects an isolated database.
+- **Persistent job database:** ParslBox saves job paths, resource requests, dependencies, tags, and status between sessions. Set `PBX_DB_PATH` to keep a separate database in each project directory or to open an existing one.
 - **Job lifecycle:** add, update, filter, remove, and run jobs with explicit parent IDs or the current registration-time `parent_tag` lookup.
 - **Resource-aware HPC execution:** pack sub-node CPU/GPU jobs, allocate exclusive nodes for multi-node MPI jobs, and assign per-rank CPU/GPU resources.
 - **Scheduler support:** `pbx qsub` for PBS and `pbx sbatch` for SLURM, with `--sched-opts` for additional directives.
-- **Dynamic discovery:** `--dynamic` is the default. Each dispatch pass re-queries for matching `Ready`/`Restart` jobs, so jobs added or re-queued during a run can be picked up. Atomic claims let multiple dynamic runs share one database. `--static` claims the initial runnable set once.
-- **HPC self-respawn chains:** `--respawn N` enables HPC walltime chain handling. A positive counter marks running jobs `Restart` and submits another link only when the resubmission gate passes. Zero marks running jobs `Failed` and permits no further link. Each app's `restart()` hook runs when a `Restart` job reaches dispatch. See [`docs/pbx-run-details.md`](docs/pbx-run-details.md).
+- **Pick up jobs during a run:** By default, ParslBox keeps looking for work, so it can pick up matching jobs you add or requeue while it’s running. Use `--static` to limit a run to the jobs it finds at startup.
+- **Continue work across HPC batches:** Use `--respawn N` to let ParslBox submit up to `N` more batches for unfinished work when a batch runs out of time. See [how automatic resubmission works](docs/pbx-run-details.md#hpc-respawn-chains).
 - **Script-driven status:** Python and Julia jobs report `Done` or `Failed` through `PBX_JOB_STATUS_REPORT`; Python scripts can use `report_status()`.
 - **Remote projects:** `pbx remote` authors jobs on one machine and submits them on an HPC machine over Globus Compute. The database stores remote paths from the first row. See [`docs/remote-workflow.md`](docs/remote-workflow.md).
 - **Python and agent interfaces:** the Python API and MCP tools call the same shared helpers as the CLI.
@@ -121,55 +121,54 @@ uv pip install .                      # same extras options as above
 
 Run `pbx config` to create a configuration file. A generated file is a scaffold. Fill in each HPC target's `pbx_python_env_setup` and each compiled app's `executable_path` before submitting HPC jobs. See [`docs/config-file.md`](docs/config-file.md) and [`skills/pbx-setup/SKILL.md`](skills/pbx-setup/SKILL.md).
 
-For a laptop or workstation, follow the [local PC workflow](docs/local-pc-workflow.md) for isolated setup, CPU and GPU job registration, previews, and direct execution.
+On Linux, WSL, and macOS, the `local` profile runs one-node jobs directly on your laptop or workstation, without a scheduler. Follow the [local PC workflow](docs/local-pc-workflow.md) to set it up and run a CPU or GPU job.
 
 ## Quick Start
 
-The examples below use HPC profiles.
+These examples use HPC profiles. Replace the paths with your job directories and use a system you configured in `pbx config`.
 
-Add jobs:
+Register a LAMMPS job, then check that ParslBox recorded it:
 
 ```bash
-# One LAMMPS job
-pbx add /path/to/sim --app lammps-kk --config polaris --ngpus 2 --tag run1
+pbx add /path/to/sim --app lammps-kk --config polaris --input in.lammps \
+  --ngpus 2 --tag production
+pbx ls --tag production
+```
 
-# Every subdirectory in the current folder as a VASP job
-pbx add all --app vasp --config polaris --tag ManyVaspCalc
+Other registration examples (choose the ones that fit your workflow):
 
-# A Python script with arguments and an environment file
+```bash
+# Register every immediate subdirectory of a folder containing only VASP jobs
+pbx add all:/path/to/vasp-runs --app vasp --config polaris --tag ManyVaspCalc
+
+# plot.py is in the job directory; give the full path to the environment file
 pbx add /path/to/analysis --app python --config polaris --input plot.py \
-  --args "--mode gpu --output-prefix test" --envfile env_setup.sh
+  --args "--mode gpu --output-prefix test" --envfile /path/to/env_setup.sh
 
-# Explicit resources and parent IDs
+# Replace 10 and 11 with existing job IDs
 pbx add /path/to/calc --app vasp --config polaris --nnodes 1 --nocc 0.5 \
   --parents "10 11" --tag stage2
 
-# Add currently Done jobs with this tag as parents
+# Use jobs already marked Done with the tag stage1 as parents
 pbx add /path/to/calc2 --app vasp --config polaris --parent-tag stage1
 ```
 
-`--parent-tag` currently resolves only jobs already marked `Done` at registration. It does not wait for pending jobs with that tag or add later completions; if no matching `Done` jobs exist, pbx warns and adds no tag-derived parents. The CLI and MCP help text describes a broader contract that is not implemented. Use explicit `--parents` IDs for pending dependencies.
+To make a job wait for unfinished parents, pass their IDs with `--parents`. `--parent-tag` only looks up jobs already marked `Done` when you register the new job.
 
-Submit through PBS or SLURM:
+Submit the `production` jobs with **one** of the following commands, from a host with access to that scheduler. Replace the queue or partition and `myproject` with your site’s values. Omit `--project` if your site does not require an account. For the SLURM example, register the LAMMPS job with `--config perlmutter-gpu` instead of `--config polaris`.
 
 ```bash
-# Short flags
-pbx qsub -c sophia -N myrun -q gpu --select 2 -T 90 -A myproject -a lammps-kk -t production
-pbx sbatch -c perlmutter-gpu -N myrun -q regular --select 2 -T 90 -A myproject -a lammps-kk -t production
+# PBS (Polaris)
+pbx qsub --config polaris --job-name myrun --queue debug --select 1 \
+  --walltime 30 --project myproject --apps lammps-kk --tags production
 
-# Long flags
-pbx qsub --config sophia --job-name myrun --queue gpu --select 2 --walltime 90 --project myproject --apps lammps-kk --tags production
-pbx sbatch --config perlmutter-gpu --job-name myrun --queue regular --select 2 --walltime 90 --project myproject --apps lammps-kk --tags production
-
-# Quote tag globs to prevent shell expansion
-pbx qsub -c sophia -N myrun -q gpu --select 2 -T 90 -A myproject -a lammps-kk -t '*nomix,prod-run'
-
-# Request up to 3 additional links, subject to the resubmission gate
-pbx qsub -c sophia -N sweep -q gpu --select 4 -T 4h -A myproject -a lammps-kk -t sweep \
-  --respawn 3
+# SLURM (Perlmutter): --queue is the partition; QoS is a separate setting
+pbx sbatch --config perlmutter-gpu --job-name myrun --queue YOUR_PARTITION --select 1 \
+  --walltime 30 --project myproject --apps lammps-kk --tags production \
+  --sched-opts '#SBATCH --qos=debug'
 ```
 
-`--project/-A` is optional when the site does not require an account. After successful direct submission, pbx prints the resolved executable and environment block for each matched app, plus the `pbx qdel` or `pbx scancel` command for cancellation. Globus authoring submission instead advises checking app executables and environment blocks in the HPC `config.yaml`.
+ParslBox prints the scheduler job ID and a `pbx qdel` or `pbx scancel` command for cancellation. See the [submission reference](docs/commands.md#pbx-qsub--pbx-sbatch) for more options, including tag patterns and `--respawn`.
 
 For a small end-to-end test, use [`job_test/create_test_jobs.py`](job_test/create_test_jobs.py) and the [example below](#example-usage).
 
@@ -181,7 +180,7 @@ See [`docs/apps.md`](docs/apps.md) for input requirements, success checks, app-s
 
 ## Supported systems
 
-ParslBox ships 26 HPC system configs plus the `local` profile. Frequently used HPC examples include:
+ParslBox ships 26 HPC system configs. Frequently used examples include:
 
 | System | Scheduler | GPUs/Node | GPU Type | Cores/Node | MPI Backend |
 |---|---|---:|---|---:|---|
@@ -192,8 +191,6 @@ ParslBox ships 26 HPC system configs plus the `local` profile. Frequently used H
 | **perlmutter-cpu** | SLURM | 0 | CPU-only | 128 | srun |
 | **kestrel-gpu** | SLURM | 4 | NVIDIA H100 | 128 | srun |
 | **kestrel-cpu** | SLURM | 0 | CPU-only | 104 | srun |
-
-The `local` profile runs one-node jobs directly on Linux, WSL, and macOS. See [`docs/hpc-systems.md`](docs/hpc-systems.md#local-profile) for capacity, backend, launcher, and device-visibility limits.
 
 See [`docs/hpc-systems.md`](docs/hpc-systems.md) for the full HPC list, untested-config caveats, and the steps for adding a system. Launcher variants such as `perlmutter-gpu-srun` and `aurora-tile` use different Parsl manager placement. Their config classes, not a universal scaling guarantee, define that behavior.
 
@@ -224,7 +221,7 @@ The full method reference is in [`docs/api-details.md`](docs/api-details.md). Th
 
 ## Agentic usage
 
-ParslBox includes an MCP server and three agent skills: `parslbox-cli`, `parslbox-api`, and `pbx-setup`. Install MCP dependencies with:
+ParslBox includes an MCP server and four agent skills: [`pbx`](skills/pbx/SKILL.md) for day-to-day work, `pbx-setup` for installation and configuration, and `parslbox-cli` and `parslbox-api` for reference. Install MCP dependencies with:
 
 ```bash
 pip install ".[agentic]"
@@ -319,9 +316,7 @@ See [`parslbox/resource_manager/README.md`](parslbox/resource_manager/README.md)
 
 The main statuses are `Ready`, `Submitted`, `Running`, `Done`, `Failed`, `Killed`, `Restart`, `Resubmitted`, and `Warning`.
 
-For HPC runs, `Submitted` and `Resubmitted` are claimed states. An orchestrator atomically claims `Ready -> Submitted` or `Restart -> Resubmitted` and stamps its batch ID. Claimed jobs that never start return to `Ready` or `Restart` during shutdown. Without respawn, a job observed as `Running` becomes `Killed` at ordinary walltime expiry or external cancellation. With a positive respawn counter, walltime marks running jobs `Restart`; with zero, it marks them `Failed`. External cancellation attempts `Killed` and does not continue the signaled orchestrator's chain.
-
-`Restart` invokes the app's `restart()` hook at dispatch, whether the status came from `pbx update` or a respawn chain. Apps without a restart implementation mark the job `Failed`.
+`Ready` jobs are waiting to run. `Submitted` and `Resubmitted` mean a ParslBox run has reserved the job. Jobs that never start return to `Ready` or `Restart` during a clean shutdown. `Restart` uses the app’s restart support rather than starting the job fresh.
 
 See [`docs/pbx-run-details.md`](docs/pbx-run-details.md) for walltime, cancellation, restart, and respawn behavior.
 

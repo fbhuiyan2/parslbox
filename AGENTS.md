@@ -4,9 +4,8 @@ ParslBox (`pbx`) orchestrates HPC jobs: register job directories in a local
 SQLite database, then submit them to PBS or SLURM, where a Parsl-based engine
 packs them onto the allocation's nodes.
 
-The detailed instructions live in three skills under `skills/`. Each is
-self-contained — read them straight from this clone; they do not need to be
-installed first.
+The instructions live under `skills/`. Each skill is self-contained and can be
+read directly from this clone without installing it first.
 
 ## Setting parslbox up
 
@@ -21,10 +20,12 @@ Two things that catch people out, both handled by the playbook:
   for each system and `executable_path` for each compiled app start as
   placeholders. Jobs fail later if they are left that way, so do not stop at
   "config written".
-- **The `/pbx-setup` slash command does not exist until the skills are
-  installed and the harness restarted.** That is no obstacle — follow the file.
+- **Setup does not require a slash command.** If the skill is not installed in
+  your harness, follow the file directly.
 
 ## Using parslbox
+
+For day-to-day work on an existing project, start with [`skills/pbx/SKILL.md`](skills/pbx/SKILL.md). It covers project selection, status reports, job changes, submission, sizing, and troubleshooting.
 
 | | |
 |---|---|
@@ -33,8 +34,7 @@ Two things that catch people out, both handled by the playbook:
 | Config file reference | [`docs/config-file.md`](docs/config-file.md) |
 | MCP server and agent practices | [`docs/agentic_usage.md`](docs/agentic_usage.md) |
 
-To make the skills available as slash commands in whichever harnesses are
-installed on this machine:
+To install the skills and enable `/pbx` in Claude Code and OpenCode 2.7.0 or newer:
 
 ```bash
 scripts/install-skills.sh          # symlinks; also --list --copy --uninstall

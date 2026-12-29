@@ -183,7 +183,7 @@ claude
 
 ## Install the skills
 
-Each skill directory is standalone and bundles its own `docs/`. Copying and symlinking both work.
+Each skill directory works on its own. The `pbx` skill covers day-to-day operations, including status reports, job updates, sizing, and submission.
 
 The installer detects supported harnesses and symlinks by default:
 
@@ -197,23 +197,9 @@ scripts/install-skills.sh --check
 scripts/install-skills.sh --uninstall
 ```
 
-Symlinks track later repository updates. `--copy` creates frozen snapshots that need refreshing after updates. The script does not replace directories it did not create, and `--uninstall` removes only its own installations. Installing the files does not verify slash-command registration; follow your harness's documented restart or reload procedure.
+In Claude Code and OpenCode, try `/pbx what is the status of this project?` after installation. Claude Code exposes the `pbx` skill directly. For OpenCode the installer also places a command in `~/.config/opencode/commands/pbx.md` (under `$XDG_CONFIG_HOME` if set). No manual command file or settings change is needed. The command requires OpenCode 2.7.0 or later on `PATH`; older or unrecognized versions get the skill only. Rerun the installer after upgrading. If the command does not appear, use `/reload` in OpenCode or `/reload-skills` in Claude Code. Other harnesses use their own skill invocation syntax.
 
-Manual Claude Code installation:
-
-```bash
-cp -r skills/parslbox-cli skills/parslbox-api skills/pbx-setup ~/.claude/skills/
-```
-
-Or use absolute symlinks:
-
-```bash
-ln -s /abs/path/to/parslbox/skills/parslbox-cli ~/.claude/skills/parslbox-cli
-ln -s /abs/path/to/parslbox/skills/parslbox-api ~/.claude/skills/parslbox-api
-ln -s /abs/path/to/parslbox/skills/pbx-setup ~/.claude/skills/pbx-setup
-```
-
-The installer maps Claude to `~/.claude/skills/` and OpenCode to `~/.config/opencode/skills/`. It also warns about potential duplicate loading from `~/.claude/skills/` and `~/.agents/skills/`. Confirm which directories your installed harness scans and keep skill names unique across them.
+Symlinks track repository updates. Rerun the installer to refresh `--copy` installations. `--list` shows the OpenCode command, and `--check` reports if it is missing, stale, unmanaged, or unsupported by the detected OpenCode version. The installer leaves user-owned commands and locally edited command copies alone. `--uninstall` removes commands installed by this script that still match the installed version.
 
 ## Agent operating practices
 
