@@ -114,3 +114,37 @@ class TestTheCliStillPrompts:
         assert "Config file already exists" in result.output
         assert "Keep old config (rename it)" in result.output
         assert "Delete old config" in result.output
+
+
+def test_first_menu_option_generates_local_only_config(isolated):
+    import yaml
+
+    result = runner.invoke(config_app, [str(isolated)], input="1\n\n")
+    assert result.exit_code == 0, result.output
+    assert "1. local (your laptop or home workstation)" in result.output
+    config = yaml.safe_load((isolated / "config.yaml").read_text())
+    assert "local" in config and "schedulers" not in config
+
+
+def test_config_menu_orders_sites_and_maps_numbers_to_profiles(isolated):
+    import re
+    import yaml
+    from parslbox.system_configs.loader import get_available_systems
+
+    result = runner.invoke(config_app, [str(isolated)], input="1 4\n\n")
+    assert result.exit_code == 0, result.output
+    system_menu = result.output.split("Available systems:", 1)[1].split("Select systems", 1)[0]
+    names = re.findall(r"^\s*\d+\. ([\w-]+)", system_menu, re.M)
+    assert names[:14] == [
+        "local", "aurora-gpu", "aurora-tile", "polaris", "sophia", "crux",
+        "lcrc-swing", "lcrc-improv", "perlmutter-gpu", "perlmutter-cpu",
+        "perlmutter-gpu-srun", "kestrel-cpu", "kestrel-gpu", "pinnacles-cenvalarc",
+    ]
+    assert [name.split("-", 1)[0] for name in names[14:]] == [
+        "delta", "delta", "delta", "anvil", "anvil", "anvil", "bridges2", "bridges2",
+        "bridges2", "expanse", "expanse", "midway3", "midway3",
+    ]
+    assert sorted(names) == sorted(get_available_systems())
+    config = yaml.safe_load((isolated / "config.yaml").read_text())
+    assert set(config["python"]) == {"local", "polaris"}
+    assert set(config["schedulers"]) == {"pbs"}

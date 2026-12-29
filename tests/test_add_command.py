@@ -1047,3 +1047,30 @@ class TestErrorTextReadsTheSameFromEveryLayer:
                 # `--` also appears as prose punctuation; only a dash pair
                 # glued to a word is flag syntax.
                 assert not _CLI_FLAG.search(w), (kwargs, w)
+
+
+@pytest.mark.parametrize("flags,expected", [
+    ([], (2, 1.0)), (["--ngpus", "1"], (1, 1.0)),
+    (["--nocc", "0.25"], (0, 0.25)), (["--nocc", "1"], (0, 1.0)),
+    (["--nnodes", "2"], "exactly one node"), (["--ngpus", "3"], "only 2 available"),
+])
+def test_local_add_preserves_resource_flags(tmp_path, monkeypatch, flags, expected):
+    from parslbox.commands.add import path_utils
+    from parslbox.utils import local_hardware as hw
+
+    hardware = hw.LocalHardware("wsl", 8, (hw.GPUProbe("cuda", "available", (
+        hw.GPUDevice("a", "GPU A"), hw.GPUDevice("b", "GPU B"))),))
+    monkeypatch.setattr(hw, "detect_local_hardware", lambda: hardware)
+    db_path = tmp_path / "jobs.db"
+    database.initialize_database(db_path)
+    monkeypatch.setattr(path_utils, "DB_FILE", db_path)
+    (tmp_path / "in.lammps").touch()
+    result = CliRunner().invoke(add_app, [str(tmp_path), "-a", "lammps", "-c", "local",
+                                          "-i", "in.lammps", *flags])
+    if isinstance(expected, str):
+        assert result.exit_code == 1 and expected in result.output
+        assert database.get_jobs(db_path) == []
+    else:
+        assert result.exit_code == 0, result.output
+        row, = database.get_jobs(db_path)
+        assert (row["ngpus"], row["node_occupancy"]) == expected

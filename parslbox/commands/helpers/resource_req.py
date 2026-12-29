@@ -13,11 +13,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from parslbox.system_configs.loader import get_available_systems, get_system_config
+from parslbox.system_configs.local import LOCAL_PROFILE, LocalSystemConfig
 
 SCHEDULABLE_STATUSES = ("Ready", "Restart")
 
 
-class UnknownSystemError(ValueError):
+class ResourceAnalysisError(ValueError):
+    """The requested analysis cannot be performed for this profile."""
+
+
+class UnknownSystemError(ResourceAnalysisError):
     """Named system is not one parslbox knows about."""
 
     def __init__(self, system_name: str):
@@ -63,6 +68,68 @@ def _cpu_nodes(cpu_jobs: List[dict]) -> tuple:
     return (nodes, nodes)
 
 
+def _local_requirements(jobs: List[dict], profile: LocalSystemConfig) -> Dict[str, Any]:
+    try:
+        hardware = profile.hardware
+    except (OSError, ValueError) as exc:
+        raise ResourceAnalysisError(str(exc)) from exc
+
+    backends = hardware.gpu_backends
+    gpu_count = profile.GPUS_PER_NODE if len(backends) <= 1 else None
+    skipped: Dict[str, int] = {}
+    fits = 0
+    incompatible = []
+    for job in jobs:
+        status = job["status"]
+        if status not in SCHEDULABLE_STATUSES:
+            skipped[status] = skipped.get(status, 0) + 1
+            continue
+        reason = None
+        if job["num_nodes"] != 1:
+            reason = "local supports exactly one node"
+        elif job["ngpus"] and gpu_count is None:
+            reason = "multiple GPU backends; backend selection is not available yet"
+        elif gpu_count is not None and job["ngpus"] > gpu_count:
+            reason = f"requests {job['ngpus']} GPUs; {gpu_count} available"
+        elif job.get("ranks_per_node", 1) > hardware.logical_cpus:
+            reason = f"requests {job['ranks_per_node']} ranks; {hardware.logical_cpus} logical CPUs available"
+        if reason:
+            incompatible.append({"job_id": job["job_id"], "reason": reason})
+        else:
+            fits += 1
+
+    return {
+        "system": LOCAL_PROFILE,
+        "cores_per_node": hardware.logical_cpus,
+        "gpus_per_node": gpu_count,
+        "schedulable": fits + len(incompatible),
+        "skipped": skipped,
+        "gpu": None,
+        "cpu": None,
+        "total": None,
+        "local_hardware": hardware.to_dict(),
+        "fits": fits,
+        "incompatible": incompatible,
+    }
+
+
+def local_requirement_lines(req: Dict[str, Any]) -> list[str]:
+    hardware = req["local_hardware"]
+    lines = [f"local ({hardware['platform']}, this process): {hardware['logical_cpus']} logical CPUs"]
+    for probe in hardware["gpu_probes"]:
+        names = ", ".join(device["name"] for device in probe["devices"])
+        if names:
+            binding = "runtime mask supported" if probe["binding_supported"] else "budget only; no device binding"
+            lines.append(f"{probe['backend']}: {len(probe['devices'])} GPU(s) ({names}); {binding}")
+        else:
+            lines.append(f"{probe['backend']}: {probe['status']}")
+    lines.append(f"Fit individually: {req['fits']}/{req['schedulable']} Ready/Restart jobs")
+    if req["skipped"]:
+        lines.append("Skipped: " + ", ".join(f"{count} {status}" for status, count in req["skipped"].items()))
+    lines.extend(f"Job {job['job_id']}: {job['reason']}" for job in req["incompatible"])
+    return lines
+
+
 def compute_requirements(jobs: List[dict], system_name: str) -> Dict[str, Any]:
     """How many nodes of `system_name` these jobs need.
 
@@ -73,6 +140,8 @@ def compute_requirements(jobs: List[dict], system_name: str) -> Dict[str, Any]:
         UnknownSystemError: `system_name` is not a configured system.
     """
     sys_config = _require_system(system_name)
+    if isinstance(sys_config, LocalSystemConfig):
+        return _local_requirements(jobs, sys_config)
     gpus_per_node = sys_config.GPUS_PER_NODE
     cores_per_node = sys_config.CORES_PER_NODE
 
@@ -206,6 +275,46 @@ def _synthetic_assignment(job_spec, gpus_per_node: int, effective_cores: int):
     )
 
 
+def _build_local_command_lines(jobs, profile, config_path):
+    from parslbox.apps.app_registry import get_app_instance
+    from parslbox.commands.helpers.local_launch import LocalLaunch, shell_exports
+    from parslbox.resource_manager.models import create_job_resource_spec
+    from parslbox.utils.pbx_config_utils import load_full_config, load_app_config
+
+    try:
+        full_config = load_full_config(config_path)
+        launch = LocalLaunch(profile)
+        profile.hardware  # Share and validate the snapshot, even for an empty preview.
+    except (OSError, ValueError) as exc:
+        raise ResourceAnalysisError(str(exc)) from exc
+
+    rows = []
+    for job in jobs:
+        row = {"job_id": job["job_id"], "app": job["app"], "resources": None, "command": None, "error": None}
+        try:
+            spec = create_job_resource_spec(job)
+            if spec.num_nodes != 1:
+                raise ValueError("Local launch requires exactly one node.")
+            if spec.ngpus > profile.GPUS_PER_NODE:
+                if len(profile.hardware.gpu_backends) > 1:
+                    raise ValueError("Local GPU launch requires one usable GPU backend.")
+                raise ValueError(f"Requests {spec.ngpus} GPUs; {profile.GPUS_PER_NODE} available.")
+            app = get_app_instance(job["app"], config_path=config_path)
+            app_config = load_app_config(job["app"], LOCAL_PROFILE, config_path=config_path)
+            # Assign as if the job starts on an idle host. No claims or files.
+            assignment = profile.create_resource_manager(None).assign_resources(job)
+            commands = launch.prepare(app, app_config, job, assignment, full_config)
+            command = app._render_command(LOCAL_PROFILE, app_config, commands, job.get("in_file"),
+                                          assignment.get_total_gpus(), commands["PBX_LOCAL_MPI_OPTS"])
+            # Preview only the launch and visibility, not environment files or hooks.
+            row["command"] = "\n".join(filter(None, (shell_exports(commands["PBX_LOCAL_GPU_ENV"]), command.strip())))
+            row["resources"] = f"1N/{spec.ngpus}G" if spec.ngpus else f"1N/{spec.node_occupancy:g}occ"
+        except Exception as exc:
+            row["error"] = str(exc)
+        rows.append(row)
+    return {"system": LOCAL_PROFILE, "jobs": rows}
+
+
 def build_command_lines(jobs: List[dict], system_name: str,
                         config_path: Optional[Path] = None) -> Dict[str, Any]:
     """The MPI/srun line each job would be launched with on `system_name`.
@@ -228,6 +337,8 @@ def build_command_lines(jobs: List[dict], system_name: str,
     from parslbox.utils.pbx_config_utils import load_full_config
 
     sys_config = _require_system(system_name)
+    if system_name == LOCAL_PROFILE:
+        return _build_local_command_lines(jobs, sys_config, config_path)
     gpus_per_node = sys_config.GPUS_PER_NODE
     excluded = getattr(sys_config, 'EXCLUDE_CORES', None) or []
     effective_cores = sys_config.CORES_PER_NODE - len(excluded)

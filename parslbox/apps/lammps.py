@@ -31,10 +31,13 @@ class LammpsApp(AppBase):
         total_gpus = kwargs['total_gpus']
 
         if total_gpus > 0:
-            from parslbox.system_configs.loader import get_system_config
-            gpus_per_node = get_system_config(kwargs['config_name']).GPUS_PER_NODE
-            n = gpus_visible_per_rank(mpi_prefix, total_gpus, gpus_per_node,
-                                      kwargs.get('mpi_commands', {}))
+            commands = kwargs.get('mpi_commands', {})
+            if 'PBX_LOCAL_GPU_CAPACITY' in commands:
+                n = commands.get('PBX_LOCAL_GPUS_PER_RANK', total_gpus)
+            else:
+                from parslbox.system_configs.loader import get_system_config
+                gpus_per_node = get_system_config(kwargs['config_name']).GPUS_PER_NODE
+                n = gpus_visible_per_rank(mpi_prefix, total_gpus, gpus_per_node, commands)
             lammps_args = f"-sf gpu -pk gpu {n} -in {in_file}"
         else:
             lammps_args = f"-in {in_file}"

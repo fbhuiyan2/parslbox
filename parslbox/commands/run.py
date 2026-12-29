@@ -11,6 +11,8 @@ from typing import Optional
 from typing_extensions import Annotated
 
 from parslbox.system_configs.loader import load_config, get_system_config
+from parslbox.system_configs.local import LOCAL_PROFILE
+from parslbox.commands.helpers.local_run import LocalRunError, WorkstationRun
 from parslbox.utils import path_utils
 from parslbox.utils.logging_utils import setup_logging, validate_log_level
 from parslbox.utils.pbx_config_utils import load_app_config, is_app_configured, load_full_config
@@ -32,6 +34,7 @@ from parslbox.commands.helpers.schedule_helpers import (
     dispatch_dynamic,
     dispatch_static,
     drain_completions,
+    _ensure_app_loaded,
 )
 from parslbox.database.status_buffer import StatusBuffer
 
@@ -88,17 +91,17 @@ def run(
         typer.Option("--dynamic/--static", help="Dynamically discover new jobs during run (default: dynamic).")
     ] = True,
     walltime_seconds: Annotated[
-        int,
+        Optional[int],
         typer.Option(
             "--walltime-seconds",
             help=(
-                "Batch job walltime in seconds. Required. The orchestrator triggers "
+                "Walltime in seconds. Required for HPC; optional for local. On HPC the orchestrator triggers "
                 "graceful shutdown before this elapses so in-flight jobs can be "
                 "marked Killed cleanly (30s grace, or 90s under --respawn). "
                 "Set automatically by `pbx qsub`/`pbx sbatch`."
             ),
         )
-    ] = ...,
+    ] = None,
     respawn: Annotated[
         Optional[int],
         typer.Option(
@@ -117,6 +120,28 @@ def run(
     """
     Run Parsl workflows by discovering and executing application plugins.
     """
+    options = dict(apps=apps, tags=tags, retries=retries, flush_interval=flush_interval,
+                   loglevel=loglevel, dynamic=dynamic)
+    if config_name == LOCAL_PROFILE:
+        try:
+            local_run = WorkstationRun(path_utils.DB_FILE, path_utils.PBX_CONFIG_FILE,
+                                       run_dir, walltime_seconds, respawn)
+            result = local_run.execute(**options)
+        except (LocalRunError, OSError) as exc:
+            typer.secho(str(exc), fg=typer.colors.RED, err=True)
+            raise typer.Exit(1) from exc
+        if result["signal"] is not None:
+            raise typer.Exit(128 + result["signal"])
+        return
+    if walltime_seconds is None:
+        raise typer.BadParameter("Required for HPC runs.", param_hint="--walltime-seconds")
+    _run_engine(config_name=config_name, run_dir=run_dir, walltime_seconds=walltime_seconds,
+                respawn=respawn, **options)
+
+
+def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
+                retries=0, flush_interval=150, loglevel="info", dynamic=True,
+                respawn=None, local_run=None):
     # Initialization
     # Use default run directory if not provided
     if run_dir is None:
@@ -135,7 +160,7 @@ def run(
     setup_logging(log_file=log_file, log_level=log_level_int)
     logger = logging.getLogger(__name__)
 
-    db_path = path_utils.DB_FILE
+    db_path = local_run.db_path if local_run else path_utils.DB_FILE
 
     logger.info("--- parslbox orchestrator starting ---")
     logger.info(f"Using Parsl run directory: {run_dir.resolve()}")
@@ -147,7 +172,9 @@ def run(
     else:
         logger.info(f"Using default database path: {db_path}")
 
-    if os.getenv("PBX_CONFIG_PATH"):
+    if local_run:
+        logger.info(f"Local run {local_run.owner}; config path: {local_run.config_path}")
+    elif os.getenv("PBX_CONFIG_PATH"):
         logger.info(f"Using custom config path: {path_utils.PBX_CONFIG_FILE}")
     else:
         logger.info(f"Using default config path: {path_utils.PBX_CONFIG_FILE}")
@@ -160,11 +187,17 @@ def run(
     # from the compute node), so we widen the grace from 30s to 90s.
     SHUTDOWN_GRACE_SECONDS = 90 if respawn is not None else 30
     process_start = time.time()
-    shutdown_at = process_start + walltime_seconds - SHUTDOWN_GRACE_SECONDS
-    logger.info(
-        f"Walltime: {walltime_seconds}s; graceful shutdown will trigger at "
-        f"~{walltime_seconds - SHUTDOWN_GRACE_SECONDS}s ({SHUTDOWN_GRACE_SECONDS}s grace)"
-    )
+    if local_run:
+        shutdown_at = None if walltime_seconds is None else process_start + walltime_seconds
+        local_run.deadline = shutdown_at
+        logger.info("Local walltime: %s", "unlimited" if shutdown_at is None else f"{walltime_seconds}s")
+        local_run.checkpoint()
+    else:
+        shutdown_at = process_start + walltime_seconds - SHUTDOWN_GRACE_SECONDS
+        logger.info(
+            f"Walltime: {walltime_seconds}s; graceful shutdown will trigger at "
+            f"~{walltime_seconds - SHUTDOWN_GRACE_SECONDS}s ({SHUTDOWN_GRACE_SECONDS}s grace)"
+        )
 
     # Job Fetching and Filtering
     # The job count will be passed to the config for dynamic worker allocation
@@ -195,6 +228,12 @@ def run(
         logger.info("No runnable jobs found matching the specified filters. Exiting.")
         return
 
+    if local_run:
+        local_run.checkpoint()
+        unsupported = [j['job_id'] for j in filtered_jobs if j['num_nodes'] != 1]
+        if unsupported:
+            raise LocalRunError(f"Local runs support exactly one node; multi-node jobs selected: {unsupported}")
+
     njobs = len(filtered_jobs)
     logger.info(f"Found {njobs} jobs to execute.")
 
@@ -203,15 +242,26 @@ def run(
 
     # Load Parsl configuration with dynamic worker count based on number of jobs
     try:
-        parsl_config, scheduler = load_config(
-            name=config_name,
-            run_dir=run_dir,
-            retries=retries,
-            max_workers=njobs  # Pass job count to limit worker spawning
-        )
-        parsl.load(parsl_config)
+        if local_run:
+            system_config = get_system_config(config_name)
+            parsl_config = system_config.get_config(run_dir=run_dir, retries=retries)
+            scheduler = system_config.SCHEDULER
+            local_run.provider = parsl_config.executors[0].provider
+            local_run.checkpoint()
+            local_run.dfk = parsl.load(parsl_config)
+        else:
+            parsl_config, scheduler = load_config(
+                name=config_name,
+                run_dir=run_dir,
+                retries=retries,
+                max_workers=njobs  # Pass job count to limit worker spawning
+            )
+            parsl.load(parsl_config)
         parsl_loaded_flag['loaded'] = True  # Mark Parsl as loaded for signal handler
-        logger.info(f"Successfully loaded Parsl config '{config_name}' with max_workers={njobs}.")
+        if local_run:
+            logger.info("Successfully loaded workstation Parsl configuration.")
+        else:
+            logger.info(f"Successfully loaded Parsl config '{config_name}' with max_workers={njobs}.")
     except (FileNotFoundError, ValueError, parsl.errors.ConfigurationError) as e:
         logger.error(f"Failed to load Parsl configuration: {e}")
         raise typer.Exit(code=1)
@@ -220,12 +270,15 @@ def run(
     job_tracker = JobTracker(filtered_jobs, db_path)
 
     # Initialize Resource Manager with JobTracker
-    system_config = get_system_config(config_name)
+    if not local_run:
+        system_config = get_system_config(config_name)
     resource_manager = system_config.create_resource_manager(job_tracker)
     logger.info(f"Initialized resource manager for {config_name}")
 
     # Initialize Status Buffer for batching database updates
     status_buffer = StatusBuffer(db_path)
+    if local_run:
+        local_run.status_buffer = status_buffer
     logger.info("Initialized StatusBuffer for batching database updates")
 
     # Build respawn-mode context (consumed by perform_shutdown at walltime).
@@ -248,29 +301,29 @@ def run(
 
     # This run's claim owner token (its scheduler batch id). Reconciliation and
     # claiming are scoped to it so concurrent runs never touch each other's jobs.
-    owner = get_scheduler_job_id(scheduler)
+    owner = local_run.owner if local_run else get_scheduler_job_id(scheduler)
+    if not local_run:
+        # Register signal handlers for graceful shutdown on walltime exceeded
+        shutdown_handler = create_shutdown_handler(
+            status_buffer, logger, parsl_loaded_flag, job_tracker, owner=owner
+        )
+        signal.signal(signal.SIGTERM, shutdown_handler)
+        signal.signal(signal.SIGINT, shutdown_handler)
+        logger.info("Registered signal handlers for SIGTERM and SIGINT")
 
-    # Register signal handlers for graceful shutdown on walltime exceeded
-    shutdown_handler = create_shutdown_handler(
-        status_buffer, logger, parsl_loaded_flag, job_tracker, owner=owner
-    )
-    signal.signal(signal.SIGTERM, shutdown_handler)
-    signal.signal(signal.SIGINT, shutdown_handler)
-    logger.info("Registered signal handlers for SIGTERM and SIGINT")
+        # Register alarm handler for timeout protection during shutdown
+        alarm_handler = create_alarm_handler(logger)
+        signal.signal(signal.SIGALRM, alarm_handler)
+        logger.info("Registered SIGALRM handler for shutdown timeout protection (10s)")
 
-    # Register alarm handler for timeout protection during shutdown
-    alarm_handler = create_alarm_handler(logger)
-    signal.signal(signal.SIGALRM, alarm_handler)
-    logger.info("Registered SIGALRM handler for shutdown timeout protection (10s)")
-
-    # Register atexit handler for normal termination
-    atexit_handler = create_atexit_handler(status_buffer, logger)
-    atexit.register(atexit_handler)
-    logger.info("Registered cleanup handlers (status buffer flushes once per dispatch pass)")
+        # Register atexit handler for normal termination
+        atexit_handler = create_atexit_handler(status_buffer, logger)
+        atexit.register(atexit_handler)
+        logger.info("Registered cleanup handlers (status buffer flushes once per dispatch pass)")
 
     # Pre-load full YAML config for MPI settings
     try:
-        full_yaml_config = load_full_config()
+        full_yaml_config = load_full_config(local_run.config_path) if local_run else load_full_config()
     except FileNotFoundError:
         full_yaml_config = {}
         logger.warning("No config.yaml found, using default MPI settings")
@@ -281,7 +334,7 @@ def run(
     app_configs = {}
     mpi_configs = {}
 
-    for app_name in unique_app_names:
+    for app_name in (unique_app_names if not local_run else ()):
         try:
             from parslbox.apps.app_registry import get_app_instance
             app_instance = get_app_instance(app_name)
@@ -338,7 +391,13 @@ def run(
         fut_to_item=fut_to_item,
         shutdown_at=shutdown_at,
         full_yaml_config=full_yaml_config,
+        local_run=local_run,
     )
+    if local_run:
+        for app_name in unique_app_names:
+            local_run.checkpoint()
+            if not _ensure_app_loaded(app_name, sched_ctx):
+                raise LocalRunError(f"Could not load local app '{app_name}'. See {log_file}.")
 
     apps_list = sorted(app_filter) if app_filter else None
     tags_list = sorted(tag_filter) if tag_filter else None
@@ -346,6 +405,8 @@ def run(
     # Static mode: one owner claims every runnable job up front (single batched
     # write) and drains the resource manager's in-memory backlog. Dynamic mode
     # holds no backlog — it re-queries and claims a capacity-sized pick per pass.
+    if local_run:
+        local_run.checkpoint()
     if not dynamic:
         ready_ids = [j['job_id'] for j in filtered_jobs if j['status'] == 'Ready']
         restart_ids = [j['job_id'] for j in filtered_jobs if j['status'] == 'Restart']
@@ -372,7 +433,9 @@ def run(
 
         # Walltime-aware shutdown: trigger graceful shutdown before the scheduler
         # kills the job. cleanup_parsl=True since we have grace-period runway.
-        if current_time >= shutdown_at:
+        if local_run:
+            local_run.checkpoint()
+        elif current_time >= shutdown_at:
             logger.warning(
                 f"Approaching walltime ({SHUTDOWN_GRACE_SECONDS}s grace) - "
                 f"initiating graceful shutdown"
@@ -474,7 +537,9 @@ def run(
         # re-dispatch latency it trades away. Falls back to a bounded blocking
         # wait when nothing is done yet, so walltime is still re-checked at the
         # poll_interval cadence.
-        drain_completions(sched_ctx, poll_interval)
+        if local_run:
+            local_run.checkpoint()
+        drain_completions(sched_ctx, min(poll_interval, 0.25) if local_run else poll_interval)
 
     logger.info("All runnable jobs processed.")
 
@@ -504,7 +569,10 @@ def run(
         logger.error(f"Failed to generate final health summary: {e}")
 
     # Cleanup
-    parsl.dfk().cleanup()
+    if local_run:
+        local_run.checkpoint()
+    else:
+        parsl.dfk().cleanup()
     total_minutes = (time.time() - process_start) / 60
     logger.info(f"Total elapsed time: {total_minutes:.2f} minutes")
     logger.info("--- parslbox orchestrator finished ---")

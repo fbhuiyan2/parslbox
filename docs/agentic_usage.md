@@ -23,7 +23,7 @@ python -m parslbox.mcp.mcp_server --port 8080
 python -m parslbox.mcp.mcp_server --stdio
 ```
 
-Exposed tools are `list_systems_and_apps`, `use_database`, `add_jobs`, `submit_pbs_job`, `submit_slurm_job`, `cancel_pbs_job`, `cancel_slurm_job`, `remove_jobs`, `update_jobs`, `get_resource_requirements`, `get_command_lines`, `filter_jobs`, `list_jobs`, `get_job`, `get_jobs`, `local_init`, `local_status`, `local_push`, and `local_pull`.
+Exposed tools are `list_systems_and_apps`, `use_database`, `add_jobs`, `submit_pbs_job`, `submit_slurm_job`, `cancel_pbs_job`, `cancel_slurm_job`, `remove_jobs`, `update_jobs`, `get_resource_requirements`, `get_command_lines`, `run_local`, `filter_jobs`, `list_jobs`, `get_job`, `get_jobs`, `local_init`, `local_status`, `local_push`, and `local_pull`.
 
 ### Database selection
 
@@ -47,6 +47,23 @@ db: kappa-cusic (/lus/flare/projects/kappa-cusic/job_database_pbx.db)
 
 Check this line before acting on a result. Call `use_database` if it names the wrong project.
 
+### Local execution on the server host
+
+`run_local` executes registered code on the MCP server host, never on the caller's machine. It blocks until the local runner stops, modifies job statuses, and writes logs on the server. The `config` argument defaults to `local`. Other schema fields are `run_dir`, `apps`, `tags`, `retries`, `walltime_seconds`, `dynamic`, and `loglevel`.
+
+Inspect the active database and config binding before calling it. Pass `config_path` when the project needs its own config, because omitting it keeps the current config.
+
+```text
+use_database(params={"path": "/abs/jobs.db", "config_path": "/abs/config.yaml"})
+run_local(params={"config": "local", "tags": ["local-cpu-demo"]})
+```
+
+Check the returned `db:` line before acting on the result. Local execution requires an ordinary workstation database without remote-project markers. A client request timeout does not guarantee cancellation. Inspect `list_jobs` and the server-side `log.pbx` before retrying.
+
+`get_resource_requirements` with `system="local"` and `get_command_lines` with `system="local"` also use the server host. Sizing checks individual fit and is not proof that a job can run. Previews assume an idle server, may not predict the GPU free at dispatch, and do not reproduce environment-file or hook orchestration.
+
+The `local_*` tools remain Globus remote-project operations. They do not invoke the workstation runner. `submit_pbs_job` and `submit_slurm_job` remain HPC scheduler interfaces. See the [local PC workflow](local-pc-workflow.md) for CLI and Python examples.
+
 ### Remote projects and removed arguments
 
 The four `local_*` tools manage the authoring copy of a [remote project](remote-workflow.md). The MCP `local_init` schema asks for an absolute `directory` because the server's working directory may differ from the caller's. The Python layer normalizes relative paths with `Path(directory).absolute()` rather than rejecting them in the schema. Use absolute paths in MCP calls so the intended project root is unambiguous.
@@ -58,7 +75,7 @@ The four `local_*` tools manage the authoring copy of a [remote project](remote-
 - An invalid destination marker refuses submission.
 - A valid destination marker takes precedence over a stray authoring marker and reports a warning.
 
-The `local_*` tools refuse to manage the HPC copy. `no_local` was removed from both submission tools and has no replacement argument. Python `local_*` names are unchanged. No scheduler-free workstation profile was added.
+The `local_*` tools refuse to manage the HPC copy. `no_local` was removed from both submission tools and has no replacement argument. Python `local_*` names are unchanged. The separate `local` system profile uses an ordinary workstation database and `run_local`, not these Globus project tools.
 
 See [`examples/chemgraph_parslbox_example/`](../examples/chemgraph_parslbox_example/) for an HTTP client example. Its checked-in client uses port 9005, so align the server and client ports rather than copying the default blindly.
 

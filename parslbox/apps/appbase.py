@@ -7,6 +7,7 @@ providing a consistent interface for all supported applications.
 
 from abc import ABC, abstractmethod
 from pathlib import Path
+import shlex
 from parsl import bash_app
 import logging
 
@@ -190,7 +191,8 @@ class AppBase(ABC):
             # Extract serializable data from assignment object
             mpi_backend = mpi_commands.get('PBX_MPI_BACKEND')
             tile_mode = mpi_commands.get('PBX_GPU_TILE_MODE', False)
-            env_vars = assignment.get_env_vars(mpi_backend=mpi_backend, tile_mode=tile_mode)
+            env_vars = (mpi_commands['PBX_LOCAL_GPU_ENV'] if 'PBX_LOCAL_GPU_ENV' in mpi_commands
+                        else assignment.get_env_vars(mpi_backend=mpi_backend, tile_mode=tile_mode))
             total_gpus = assignment.get_total_gpus()
             assignment_summary = assignment.get_summary()
             
@@ -235,9 +237,6 @@ class AppBase(ABC):
         mpi_prefix = mpi_commands.get('PBX_MPI_PREFIX', '')
         mpi_env_setup = mpi_commands.get('PBX_MPI_ENV_SETUP', '')
 
-        # Get executable from app config
-        executable = app_config.get('executable_path', '')
-
         # Environment setup from app config (config.yaml)
         env_setup_frm_appconfig = app_config.get('environment_setup', '')
 
@@ -250,23 +249,18 @@ class AppBase(ABC):
             except Exception as e:
                 env_setup_frm_envfile = f"echo 'Warning: Could not read env_file {env_file}: {e}'"
 
-        # Handle mpi_opts - use empty string if None
-        mpi_opts_str = mpi_opts if mpi_opts is not None else ''
+        local = 'PBX_LOCAL_GPU_ENV' in mpi_commands
+        mpi_opts_str = mpi_commands.get('PBX_LOCAL_MPI_OPTS', mpi_opts if mpi_opts is not None else '')
 
-        # GPU/resource env vars from resource manager
-        env_exports_frm_rsrc_mgr = self._format_env_vars(env_vars)
+        if local:
+            from parslbox.commands.helpers.local_launch import shell_exports
 
-        # Get app-specific command template
-        command = self.get_command_template(
-            mpi_prefix=mpi_prefix,
-            mpi_opts_str=mpi_opts_str,
-            executable=executable,
-            in_file=in_file,
-            total_gpus=total_gpus,
-            config_name=config_name,
-            app_config=app_config,
-            mpi_commands=mpi_commands
-        )
+            env_exports_frm_rsrc_mgr = shell_exports(env_vars)
+            job_path = shlex.quote(job_path) + ' || exit 1'
+        else:
+            env_exports_frm_rsrc_mgr = self._format_env_vars(env_vars)
+
+        command = self._render_command(config_name, app_config, mpi_commands, in_file, total_gpus, mpi_opts_str)
 
         # App-specific setup (e.g., OMP_NUM_THREADS)
         setup_frm_app = self.get_additional_setup(
@@ -275,6 +269,12 @@ class AppBase(ABC):
             mpi_prefix=mpi_prefix,
             mpi_commands=mpi_commands
         )
+
+        # Apply local runtime masks and preflight after all environment setup.
+        if local:
+            setup_frm_app = "\n".join(filter(None, (setup_frm_app, env_exports_frm_rsrc_mgr,
+                                                    mpi_commands.get("PBX_LOCAL_PREFLIGHT"))))
+            env_exports_frm_rsrc_mgr = ""
 
         # Construct the full bash script
         return f"""
@@ -302,6 +302,18 @@ echo "INFO: Resource assignment: {assignment_summary}"
 {command}
 """
     
+    def _render_command(self, config_name, app_config, mpi_commands, in_file, total_gpus, mpi_opts_str):
+        return self.get_command_template(
+            mpi_prefix=mpi_commands.get('PBX_MPI_PREFIX', ''),
+            mpi_opts_str=mpi_opts_str,
+            executable=app_config.get('executable_path', ''),
+            in_file=in_file,
+            total_gpus=total_gpus,
+            config_name=config_name,
+            app_config=app_config,
+            mpi_commands=mpi_commands,
+        )
+
     def check_success(self, job_id: int, job_path: Path, db_path: Path, error_message: str = None) -> str:
         """
         Check if the job completed successfully and return final status.

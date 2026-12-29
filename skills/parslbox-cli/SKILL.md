@@ -1,11 +1,11 @@
 ---
 name: parslbox-cli
-description: Help with ParslBox `pbx` shell commands, including adding/listing/filtering/updating/removing jobs, scheduler submission (qsub/sbatch), cancellation (qdel/scancel), `pbx config` setup, and `pbx remote` projects over Globus. Use when the user runs `pbx` in a terminal, asks how to submit or manage jobs from the CLI, or troubleshoots command and flag behavior. Do NOT use for Python `from parslbox.api import ParslBox` questions, which go to parslbox-api.
+description: Help with ParslBox `pbx` shell commands, including adding/listing/filtering/updating/removing jobs, scheduler submission (qsub/sbatch), cancellation (qdel/scancel), `pbx config` setup, local registration, previews, and execution, and `pbx remote` projects over Globus. Use when the user runs `pbx` in a terminal, asks how to submit or manage jobs from the CLI, or troubleshoots command and flag behavior. Do NOT use for Python `from parslbox.api import ParslBox` questions, which go to parslbox-api.
 ---
 
 # ParslBox CLI (`pbx`)
 
-Authoritative reference: [docs/commands.md](docs/commands.md). The skill is a short index. Read the reference for non-trivial flags, edge cases, and output formats.
+Authoritative reference: [docs/commands.md](docs/commands.md). The skill is a short index. Read the reference for non-trivial flags, edge cases, and output formats. For workstation setup and execution, follow [docs/local-pc-workflow.md](docs/local-pc-workflow.md).
 
 ## Commands at a glance
 
@@ -14,7 +14,7 @@ Authoritative reference: [docs/commands.md](docs/commands.md). The skill is a sh
 | [`pbx config`](docs/config-file.md) | Create or reconfigure a config and database interactively. |
 | `pbx add` | Register one job, several paths, or every subdirectory with `all` or `all:<dir>`. |
 | `pbx ls` | List jobs with filters and optional positional count. |
-| `pbx info` | Show job fields, resource requirements, or command-line previews. |
+| `pbx info` | Show job fields, resource estimates, and read-only HPC or `local` launch previews. |
 | `pbx filter` | Print matching job IDs for shell composition. |
 | `pbx update` | Edit status, resources, dependencies, tags, input, args, or environment file. |
 | `pbx rm` | Delete jobs by ID or range. `pbx rm all` asks for confirmation. |
@@ -22,7 +22,7 @@ Authoritative reference: [docs/commands.md](docs/commands.md). The skill is a sh
 | `pbx sbatch` | Generate and submit a SLURM batch. |
 | `pbx qdel` / `pbx scancel` | Cancel a ParslBox batch with a grace period and database reconciliation. |
 | `pbx remote` | Manage authoring projects with `init`, `status`, `push`, and `pull`. |
-| `pbx run` | Run the in-allocation engine, normally through a generated script. Direct use requires the allocation and its required arguments. |
+| `pbx run` | Run the in-allocation HPC engine or execute `local` jobs directly on the workstation. HPC walltime is required and local walltime is optional. |
 
 Use `pbx <command> --help` for its exact options.
 
@@ -36,9 +36,19 @@ Use `pbx <command> --help` for its exact options.
 - **Row limits:** `pbx ls 10` prints the first 10, `pbx ls -20` the last 20, and `pbx ls all` prints everything. Bare `pbx ls` prints the first and last 10 when more than 25 jobs match.
 - **Statuses:** valid values are `Ready`, `Submitted`, `Running`, `Done`, `Failed`, `Killed`, `Restart`, `Resubmitted`, and `Warning`. `Submitted` and `Resubmitted` are normally transient claimed states. Users normally set `Ready` or `Restart`.
 - **Dynamic discovery:** `--dynamic` is the default and re-queries for runnable jobs during dispatch. Atomic claims allow dynamic runs to share a database. `--static` claims the initial runnable set once.
-- **Respawn:** `--respawn N` enables walltime chain handling and decreases the counter at each link. A positive counter marks running jobs `Restart` and submits another link only when the gate passes. Zero marks them `Failed` and permits no further link. See [docs/pbx-run-details.md](docs/pbx-run-details.md).
+- **HPC respawn:** `--respawn N` enables HPC walltime chain handling and decreases the counter at each link. A positive counter marks running jobs `Restart` and submits another link only when the gate passes. Zero marks them `Failed` and permits no further link. Local runs reject `--respawn`. See [docs/pbx-run-details.md](docs/pbx-run-details.md).
 
-## Local projects (`pbx remote`)
+## Local profile (`local`)
+
+Use `local` on native Linux, WSL, or macOS for one-node registration, read-only previews, and direct execution. `pbx config` accepts it alone or with HPC systems. Use an ordinary workstation DB without remote-project markers. Follow [docs/local-pc-workflow.md](docs/local-pc-workflow.md) for isolated absolute config and DB paths, environment activation, and copyable CPU and GPU examples.
+
+Positive `--ngpus` requests a GPU budget. Any `--nocc` selects CPU mode and controls admission rather than CPU affinity. Do not combine them. With both omitted, no usable backend means full CPU and one usable backend requests all its GPUs. Mixed backends require explicit CPU selection such as `--nocc 1`, with no GPU backend selection.
+
+`pbx info ... --req local` checks individual fit on the calling process and is not proof that a job can run. `pbx info ... --cmdline local` builds a read-only command and mask for an idle host. It may not predict the GPU free at dispatch and does not reproduce environment-file or hook orchestration.
+
+`pbx run --config local` blocks on the current host. Tags and run directory are optional, and `--ngpus` belongs to `pbx add`, not `run`. Local walltime is optional and positive when supplied. Local runs reject `--respawn`. `qsub` and `sbatch` remain HPC-only. See [docs/pbx-run-details.md](docs/pbx-run-details.md#local-workstation-runs) for owner-scoped cancellation and output retry behavior.
+
+## Remote-authoring projects (`pbx remote`)
 
 A local project holds `job_database_pbx-local.db` and `.pbxlocal.yaml`. Its database stores remote HPC paths from the first row. For example, `pbx add ./run_a` in a project rooted at `/lus/flare/.../proj1` stores `/lus/flare/.../proj1/run_a`. See [docs/remote-workflow.md](docs/remote-workflow.md).
 
@@ -51,7 +61,9 @@ A local project holds `job_database_pbx-local.db` and `.pbxlocal.yaml`. Its data
 - Paths under the project root must exist locally and are stored with the remote prefix. Outside paths must be absolute and are stored unchanged without a local existence check.
 - Point `PBX_DB_PATH` at the database file on either copy. For CLI commands, a directory resolves to `job_database_pbx.db`; marked project commands refuse that wrong filename and require `job_database_pbx-local.db`. Only `init` uses the current directory. Run all `pbx remote` commands on the authoring copy.
 
-The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python/MCP `local_*` names remain unchanged. No scheduler-free workstation profile was added.
+The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python/MCP `local_*` names remain unchanged.
+
+The `local` system profile is separate from remote-authoring projects. Remote execution still requires an HPC scheduler.
 
 ## App names
 
@@ -67,4 +79,4 @@ Built-ins are `lammps-kk`, `vasp`, `orca`, `python`, `julia`, `lammps`, `gromacs
 
 ## Further reading
 
-Read [docs/commands.md](docs/commands.md) for exact commands, [docs/config-file.md](docs/config-file.md) for configuration, [docs/apps.md](docs/apps.md) for app behavior, [docs/pbx-run-details.md](docs/pbx-run-details.md) for runtime states, and [docs/remote-workflow.md](docs/remote-workflow.md) for remote projects.
+Read [docs/local-pc-workflow.md](docs/local-pc-workflow.md) for workstation setup, [docs/commands.md](docs/commands.md) for exact commands, [docs/config-file.md](docs/config-file.md) for configuration, [docs/apps.md](docs/apps.md) for app behavior, [docs/pbx-run-details.md](docs/pbx-run-details.md) for runtime states, and [docs/remote-workflow.md](docs/remote-workflow.md) for remote projects.

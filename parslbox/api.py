@@ -196,17 +196,10 @@ class ParslBox:
 
     @staticmethod
     def available_systems() -> List[Dict[str, Any]]:
-        """
-        Every HPC system ParslBox is configured for, with its hardware.
+        """Built-in profiles and static specs.
 
-        The names returned here are what `config=` / `system=` take
-        everywhere else in this API. A static method because the answer is
-        built in and does not depend on a database or a config file.
-
-        Returns:
-            List of dicts with 'name', 'scheduler' ('PBS' or 'SLURM'),
-            'cores_per_node', 'gpus_per_node' (0 on CPU-only systems),
-            'gpu_type' (None there) and 'mpi_backend'.
+        Local has no scheduler and its hardware fields are None.
+        Use resource_requirements("local") to probe this process.
         """
         return get_system_specs()
 
@@ -574,7 +567,8 @@ class ParslBox:
     def resource_requirements(self, system: str,
                               job_ids: Optional[List[int]] = None) -> Dict[str, Any]:
         """
-        How many nodes of `system` these jobs would need.
+        How many HPC nodes these jobs need, or which jobs fit this process's
+        hardware for `system="local"`.
 
         Only Ready/Restart jobs are counted; the rest come back under
         'skipped'. Nothing is submitted and nothing is changed.
@@ -587,7 +581,8 @@ class ParslBox:
         Returns:
             Dict with 'system', 'gpus_per_node', 'cores_per_node',
             'schedulable', 'skipped', and 'gpu' / 'cpu' / 'total' blocks
-            (None when that class of job is absent).
+            (None when that class of job is absent). Local results also contain
+            local_hardware, fits, and incompatible.
 
         Raises:
             ValidationError: `system` is not a configured system.
@@ -598,7 +593,7 @@ class ParslBox:
                 else database.get_jobs_by_ids(self.db_path, job_ids))
         try:
             return resource_req.compute_requirements(jobs, system)
-        except resource_req.UnknownSystemError as e:
+        except resource_req.ResourceAnalysisError as e:
             raise ValidationError(str(e))
 
     def command_lines(self, system: str,
@@ -606,9 +601,8 @@ class ParslBox:
         """
         The MPI/srun line each job would be launched with on `system`.
 
-        A preview only: nothing runs, hostnames are placeholders, and any
-        rankfiles the command names are generated into a temporary directory
-        that is removed before returning.
+        Nothing runs. HPC previews use placeholder hostnames and temporary
+        rankfiles. Local previews assume an idle workstation.
 
         Args:
             system: Target system, e.g. 'aurora-tile', 'polaris'.
@@ -628,7 +622,7 @@ class ParslBox:
         try:
             return resource_req.build_command_lines(jobs, system,
                                                     config_path=self.config_path)
-        except resource_req.UnknownSystemError as e:
+        except resource_req.ResourceAnalysisError as e:
             raise ValidationError(str(e))
 
     def run(
@@ -638,33 +632,30 @@ class ParslBox:
         apps: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
         retries: int = 0,
+        walltime_seconds: Optional[int] = None,
+        dynamic: bool = True,
+        loglevel: str = "info",
     ) -> Dict[str, Any]:
-        """
-        Run Parsl workflows by discovering and executing jobs.
+        """Run the queue on this host, blocking until the local runner exits."""
+        from parslbox.commands.helpers.local_run import LocalRunError, run_in_subprocess
+        from parslbox.system_configs.local import LOCAL_PROFILE
+        from parslbox.utils.logging_utils import validate_log_level
 
-        This is a complex method that handles the full execution lifecycle.
-        For detailed execution, see the run command implementation.
-
-        Args:
-            config: System configuration name
-            run_dir: Directory for Parsl run files (default: timestamped)
-            apps: List of apps to run (None for all)
-            tags: List of tags to run (None for all)
-            retries: Number of retries for failed tasks
-
-        Returns:
-            Dictionary with execution summary
-
-        Note:
-            This method is a simplified wrapper. For full control, use the
-            run command directly or extend this method.
-        """
-        # This is a placeholder - full implementation would mirror run.py
-        # For now, we'll provide a basic structure
-        raise NotImplementedError(
-            "Full run() implementation requires complex async execution. "
-            "Use pbx run command or extend this method."
-        )
+        if config != LOCAL_PROFILE:
+            raise NotImplementedError("ParslBox.run() supports only local; use pbx run inside an HPC allocation.")
+        try:
+            validate_log_level(loglevel)
+            if retries < 0:
+                raise LocalRunError("retries must not be negative.")
+            return run_in_subprocess(
+                db_path=self.db_path, config_path=self.config_path, run_dir=run_dir,
+                walltime_seconds=walltime_seconds,
+                options=dict(apps=",".join(apps) if apps else None,
+                             tags=",".join(tags) if tags else None,
+                             retries=retries, dynamic=dynamic, loglevel=loglevel),
+            )
+        except (OSError, ValueError) as exc:
+            raise ValidationError(str(exc)) from exc
 
     def qsub(
         self,

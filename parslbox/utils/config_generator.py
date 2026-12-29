@@ -9,6 +9,7 @@ Used by 'pbx config' command to create minimal, relevant configurations.
 
 from typing import List, Dict, Any
 from parslbox.system_configs.loader import get_system_config, get_available_systems
+from parslbox.system_configs.local import LOCAL_PROFILE
 from parslbox.apps.app_registry import APP_FACTORY
 from parslbox.utils.pbx_config_template import (
     PBS_TEMPLATE, SLURM_TEMPLATE,
@@ -42,11 +43,10 @@ class ConfigGenerator:
         # Header
         sections.append(self._generate_header())
 
-        # Scheduler templates (only those needed)
-        sections.append(self._generate_schedulers())
-
-        # Scheduler options documentation
-        sections.append(self._generate_sched_opts_section())
+        has_hpc = any(name != LOCAL_PROFILE for name in self.systems)
+        if has_hpc:
+            sections.append(self._generate_schedulers())
+            sections.append(self._generate_sched_opts_section())
 
         # System configs
         sections.append(self._generate_systems())
@@ -57,8 +57,8 @@ class ConfigGenerator:
         # Custom apps placeholder
         sections.append(self._generate_custom_apps_section())
 
-        # Footer with MPI reference
-        sections.append(self._generate_footer())
+        if has_hpc:
+            sections.append(self._generate_footer())
 
         return "\n".join(sections)
 
@@ -88,6 +88,8 @@ class ConfigGenerator:
         schedulers_needed = set()
 
         for sys_name in self.systems:
+            if sys_name == LOCAL_PROFILE:
+                continue
             try:
                 sys_config = get_system_config(sys_name)
                 schedulers_needed.add(sys_config.SCHEDULER.upper())
@@ -120,6 +122,10 @@ class ConfigGenerator:
                 mpi_defaults = sys_config.get_default_mpi_config_yaml()
 
                 output += f"{sys_name}:\n"
+                if sys_name == LOCAL_PROFILE:
+                    output += "  # Hardware is detected on the local machine.\n  mpi:\n"
+                    output += f"    backend: {mpi_defaults['backend']}\n\n"
+                    continue
                 output += "  pbx_python_env_setup: |\n"
                 output += "    module purge\n"
                 output += "    module reset\n"
@@ -223,8 +229,8 @@ class ConfigGenerator:
         output += "# Application configurations\n"
         output += "# ---------------------------------------------------------------------------\n\n"
 
-        # Add example app config template first
-        output += self._generate_example_app_template()
+        if any(name != LOCAL_PROFILE for name in self.systems):
+            output += self._generate_example_app_template()
 
         # Add selected apps
         for app_name in self.apps:
@@ -243,6 +249,11 @@ class ConfigGenerator:
                     output += "    # Set JULIA_PROJECT in environment_setup or env_file to activate a project\n"
                 else:
                     output += f"    executable_path: \"/path/to/your/{app_name}/executable/on/{sys_name}\"\n"
+
+                if sys_name == LOCAL_PROFILE:
+                    output += "    # direct (no MPI) or mpirun (requires OpenMPI installed locally).\n"
+                    output += '    launcher: direct\n    environment_setup: ""\n\n'
+                    continue
 
                 output += "    environment_setup: |\n"
                 output += "      # Start with purge & reset so worker subprocesses\n"

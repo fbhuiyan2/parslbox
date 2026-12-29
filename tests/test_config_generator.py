@@ -596,3 +596,30 @@ class TestIntegrationScenarios:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_local_config_only_adds_local_sections(monkeypatch):
+    from parslbox.utils import local_hardware
+
+    def no_probe():
+        pytest.fail("config generation should not probe hardware")
+
+    monkeypatch.setattr(local_hardware, "detect_local_hardware", no_probe)
+    apps = get_builtin_apps()
+    local = ConfigGenerator(["local"], apps).generate()
+    config = yaml.safe_load(local)
+    assert "module purge" not in local and "module load" not in local
+    assert "schedulers" not in config
+    assert "mpirun (requires OpenMPI installed locally)" in local
+    assert config["local"] == {"mpi": {"backend": "openmpi"}}
+    assert config["python"]["local"] == {"launcher": "direct", "environment_setup": ""}
+    assert config["lammps"]["local"]["executable_path"].endswith("/local")
+
+    hpc = yaml.safe_load(ConfigGenerator(["polaris"], apps).generate())
+    mixed = yaml.safe_load(ConfigGenerator(["polaris", "local"], apps).generate())
+    assert mixed.pop("local") == config["local"]
+    for name in apps:
+        assert config[name]["local"]["launcher"] == "direct"
+        assert "launcher" not in hpc[name]["polaris"]
+        assert mixed[name].pop("local") == config[name]["local"]
+    assert mixed == hpc

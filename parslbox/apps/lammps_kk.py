@@ -54,8 +54,12 @@ class LammpsKokkosApp(AppBase):
         # - none/absent: all GPUs visible to each rank
         from parslbox.system_configs.loader import get_system_config
         config_name = kwargs['config_name']
-        gpus_per_node = get_system_config(config_name).GPUS_PER_NODE
-        if total_gpus > 0 and ('map_gpu' in mpi_prefix or ('.sh' in mpi_prefix and 'wrapper' in mpi_prefix)):
+        commands = kwargs.get('mpi_commands', {})
+        gpus_per_node = (commands['PBX_LOCAL_GPU_CAPACITY'] if 'PBX_LOCAL_GPU_CAPACITY' in commands
+                         else get_system_config(config_name).GPUS_PER_NODE)
+        if 'PBX_LOCAL_GPU_CAPACITY' in commands:
+            lammps_gpu_count = commands.get('PBX_LOCAL_GPUS_PER_RANK', total_gpus)
+        elif total_gpus > 0 and ('map_gpu' in mpi_prefix or ('.sh' in mpi_prefix and 'wrapper' in mpi_prefix)):
             lammps_gpu_count = 1
         elif total_gpus > 0 and 'mask_gpu' in mpi_prefix:
             mpi_commands = kwargs.get('mpi_commands', {})

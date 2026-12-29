@@ -22,16 +22,19 @@ class TestSchemaDescriptionsAreGenerated:
     """Each of these was a hand-typed list. The point of the change is that
     adding a system or an app cannot leave one of them behind."""
 
-    @pytest.mark.parametrize("schema,field", [
-        (schemas.AddJobSchema, "config"),
-        (schemas.QSubSchema, "config"),
-        (schemas.SBatchSchema, "config"),
-        (schemas.ResourceRequirementsSchema, "system"),
-        (schemas.CommandLinesSchema, "system"),
+    @pytest.mark.parametrize("schema,field,accepts_local", [
+        (schemas.AddJobSchema, "config", True),
+        (schemas.QSubSchema, "config", False),
+        (schemas.SBatchSchema, "config", False),
+        (schemas.ResourceRequirementsSchema, "system", True),
+        (schemas.CommandLinesSchema, "system", True),
     ])
-    def test_the_field_names_every_system(self, schema, field):
+    def test_the_field_names_every_applicable_system(self, schema, field, accepts_local):
         desc = schema.model_fields[field].description
-        assert _quoted(desc) == set(get_available_systems()), field
+        systems = set(get_available_systems())
+        if not accepts_local:
+            systems.remove("local")
+        assert _quoted(desc) == systems, field
 
     def test_the_app_field_names_every_builtin(self):
         desc = schemas.AddJobSchema.model_fields["app"].description

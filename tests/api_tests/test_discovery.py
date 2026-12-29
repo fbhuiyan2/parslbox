@@ -33,6 +33,11 @@ class TestAvailableSystems:
     def test_the_specs_match_the_config_classes(self):
         by_name = {s["name"]: s for s in ParslBox.available_systems()}
         for name, cls in CONFIG_FACTORIES.items():
+            if name == "local":
+                assert by_name[name]["scheduler"] is None
+                assert by_name[name]["gpus_per_node"] is None
+                assert by_name[name]["cores_per_node"] is None
+                continue
             assert by_name[name]["scheduler"] == cls.SCHEDULER
             assert by_name[name]["gpus_per_node"] == cls.GPUS_PER_NODE
             assert by_name[name]["cores_per_node"] == cls.CORES_PER_NODE

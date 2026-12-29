@@ -60,11 +60,17 @@ class SchedulerContext:
     mpi_configs: dict
     restarting_job_ids: set
     fut_to_item: dict
-    shutdown_at: float
+    shutdown_at: Optional[float]
     full_yaml_config: dict = field(default_factory=dict)
+    local_run: object = None
+    local_launch: object = None
 
     def remaining_walltime(self) -> float:
-        return self.shutdown_at - time.time()
+        return float("inf") if self.shutdown_at is None else self.shutdown_at - time.time()
+
+    def checkpoint(self):
+        if self.local_run is not None:
+            self.local_run.checkpoint()
 
 
 def coarse_pick(candidates: List[dict], budget: int) -> List[dict]:
@@ -95,6 +101,13 @@ def _ensure_app_loaded(app_name: str, ctx: SchedulerContext) -> bool:
         from parslbox.apps.app_registry import get_app_instance
         from parslbox.utils.pbx_config_utils import load_app_config
         from parslbox.resource_manager.mpi_config import load_mpi_config
+
+        if ctx.local_run is not None:
+            instance = get_app_instance(app_name, config_path=ctx.local_run.config_path)
+            config = load_app_config(app_name, ctx.config_name, config_path=ctx.local_run.config_path)
+            ctx.app_configs[app_name] = config
+            ctx.app_instances[app_name] = instance
+            return True
 
         ctx.app_instances[app_name] = get_app_instance(app_name)
         ctx.app_configs[app_name] = load_app_config(
@@ -128,7 +141,6 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
 
     app_instance = ctx.app_instances[app_name]
     app_config = ctx.app_configs[app_name]
-    mpi_config = ctx.mpi_configs[app_name]
     resource_manager = ctx.resource_manager
     status_buffer = ctx.status_buffer
 
@@ -142,39 +154,52 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
 
         job_spec = create_job_resource_spec(job)
 
-        mpi_commands = build_mpi_command(
-            mpi_config=mpi_config,
-            system_config=ctx.system_config,
-            assignment=assignment,
-            job_spec=job_spec,
-            job_path=str(job_path),
-        )
-        if mpi_config.env_setup:
-            mpi_commands['PBX_MPI_ENV_SETUP'] = mpi_config.env_setup
-        mpi_commands['PBX_MPI_BACKEND'] = mpi_config.backend.value
-        mpi_commands['PBX_GPU_TILE_MODE'] = 'tile' in type(ctx.system_config).__name__.lower()
-
-        hostnames = list(assignment.hostnames)
-        if mpi_config.use_short_hostnames:
-            hostnames = [h.split('.')[0] for h in hostnames]
-        mpi_commands['PBX_HOSTNAMES'] = ','.join(hostnames)
-        mpi_commands['PBX_CORES_PER_NODE'] = str(ctx.system_config.CORES_PER_NODE)
-        mpi_commands['PBX_RANKS_PER_NODE'] = str(job_spec.ranks_per_node)
-
-        logger.info(f"Job {job_id}: Generated MPI command - {mpi_commands.get('PBX_MPI_PREFIX', 'None')}")
-
         hook_gpu_env_vars = None
-        if app_instance.RUN_HOOKS_ON_COMPUTE:
-            single_rank_launcher = build_single_rank_launcher(
+        hook_options = {}
+        if ctx.local_run is not None:
+            from parslbox.commands.helpers.local_launch import LocalLaunch
+
+            if ctx.local_launch is None:
+                ctx.local_launch = LocalLaunch(ctx.system_config)
+            mpi_commands = ctx.local_launch.prepare(app_instance, app_config, job, assignment, ctx.full_yaml_config)
+            if app_instance.RUN_HOOKS_ON_COMPUTE:
+                mpi_commands['PBX_SINGLE_RANK_LAUNCHER'] = ''
+                hook_gpu_env_vars = mpi_commands['PBX_LOCAL_GPU_ENV']
+                hook_options = {'local_run': ctx.local_run, 'local_environment_setup': app_config.get('environment_setup')}
+        else:
+            mpi_config = ctx.mpi_configs[app_name]
+            mpi_commands = build_mpi_command(
                 mpi_config=mpi_config,
+                system_config=ctx.system_config,
                 assignment=assignment,
+                job_spec=job_spec,
+                job_path=str(job_path),
             )
-            mpi_commands['PBX_SINGLE_RANK_LAUNCHER'] = single_rank_launcher
-            logger.info(f"Job {job_id}: Single-rank launcher - {single_rank_launcher}")
-            hook_gpu_env_vars = assignment.get_env_vars(
-                mpi_backend=mpi_commands.get('PBX_MPI_BACKEND'),
-                tile_mode=mpi_commands.get('PBX_GPU_TILE_MODE', False),
-            )
+            if mpi_config.env_setup:
+                mpi_commands['PBX_MPI_ENV_SETUP'] = mpi_config.env_setup
+            mpi_commands['PBX_MPI_BACKEND'] = mpi_config.backend.value
+            mpi_commands['PBX_GPU_TILE_MODE'] = 'tile' in type(ctx.system_config).__name__.lower()
+
+            hostnames = list(assignment.hostnames)
+            if mpi_config.use_short_hostnames:
+                hostnames = [h.split('.')[0] for h in hostnames]
+            mpi_commands['PBX_HOSTNAMES'] = ','.join(hostnames)
+            mpi_commands['PBX_CORES_PER_NODE'] = str(ctx.system_config.CORES_PER_NODE)
+            mpi_commands['PBX_RANKS_PER_NODE'] = str(job_spec.ranks_per_node)
+
+            logger.info(f"Job {job_id}: Generated MPI command - {mpi_commands.get('PBX_MPI_PREFIX', 'None')}")
+
+            if app_instance.RUN_HOOKS_ON_COMPUTE:
+                single_rank_launcher = build_single_rank_launcher(
+                    mpi_config=mpi_config,
+                    assignment=assignment,
+                )
+                mpi_commands['PBX_SINGLE_RANK_LAUNCHER'] = single_rank_launcher
+                logger.info(f"Job {job_id}: Single-rank launcher - {single_rank_launcher}")
+                hook_gpu_env_vars = assignment.get_env_vars(
+                    mpi_backend=mpi_commands.get('PBX_MPI_BACKEND'),
+                    tile_mode=mpi_commands.get('PBX_GPU_TILE_MODE', False),
+                )
 
         # Lazy per-job restart() — after resources are assigned, before dispatch.
         if is_restart:
@@ -190,6 +215,7 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
             else:
                 logger.info(f"Job {job_id}: restart() returned no patch (rerun as-is)")
 
+        ctx.checkpoint()
         logger.info(f"Running preprocessing for Job ID {job_id}...")
         if app_instance.RUN_HOOKS_ON_COMPUTE:
             dispatch_hook_on_compute(
@@ -203,6 +229,7 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
                 db_path=ctx.db_path,
                 app_config=app_config,
                 config_name=ctx.config_name,
+                **hook_options,
             )
         else:
             app_instance.preprocess(
@@ -213,6 +240,7 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
                 config_name=ctx.config_name,
             )
 
+        ctx.checkpoint()
         stdout_path = job_path / f"pbx_job_{job_id}.out"
         stderr_path = job_path / f"pbx_job_{job_id}.err"
         file_mode = choose_output_mode(
@@ -247,6 +275,7 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
             'single_rank_launcher': mpi_commands.get('PBX_SINGLE_RANK_LAUNCHER'),
             'env_file': job.get('env_file'),
             'gpu_env_vars': hook_gpu_env_vars,
+            **({'local_hook_options': hook_options} if hook_options else {}),
         }
 
         logger.info(f"Job {job_id}: Successfully created Parsl future")
@@ -271,6 +300,7 @@ def _try_dispatch(job: dict, ctx: SchedulerContext, is_restart: bool) -> str:
     Returns 'dispatched' | 'nofit' (InsufficientResources — caller decides
     revert vs keep-in-backlog) | 'failed' (buffered Failed already).
     """
+    ctx.checkpoint()
     job_id = job['job_id']
     try:
         ctx.resource_manager.assign_resources(job)
@@ -302,6 +332,7 @@ def dispatch_dynamic(
     total_dispatched = 0
 
     while True:
+        ctx.checkpoint()
         budget = ctx.resource_manager.free_node_capacity()
         if budget <= 0:
             break
@@ -437,6 +468,7 @@ def handle_completion(fut, ctx: SchedulerContext) -> None:
                     job_id=job_id,
                     job_path=job_path,
                     db_path=db_path,
+                    **item.get('local_hook_options', {}),
                 )
             else:
                 final_status = app_instance.postprocess(
@@ -539,7 +571,7 @@ def drain_completions(ctx: SchedulerContext, poll_interval: float) -> int:
         # needed to reconcile state. Bail out and let the caller's top-of-loop
         # check fire; anything handled so far is already in the buffer and gets
         # flushed by perform_shutdown's STEP 1.
-        if ctx.remaining_walltime() <= 0:
+        if ctx.remaining_walltime() <= 0 or (ctx.local_run is not None and ctx.local_run.reason):
             break
     return handled
 

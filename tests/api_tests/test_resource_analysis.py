@@ -92,3 +92,25 @@ class TestCommandLines:
         before = seeded.list_jobs()
         seeded.command_lines("aurora-tile")
         assert seeded.list_jobs() == before
+
+
+def test_local_api_registers_and_sizes_metal_budget_jobs(pbx, tmp_path, monkeypatch):
+    from parslbox.api import ValidationError
+    from parslbox.utils import local_hardware as hw
+
+    hardware = hw.LocalHardware("macos", 8, (hw.GPUProbe("metal", "available", (
+        hw.GPUDevice("metal-id", "Apple GPU"),)),))
+    monkeypatch.setattr(hw, "detect_local_hardware", lambda: hardware)
+    kwargs = dict(paths=[str(tmp_path)], app="lammps", config="local", ngpus=1)
+    with pytest.raises(ValidationError, match="exactly one node"):
+        pbx.add_jobs(**kwargs, nnodes=2)
+    ids, failures, _ = pbx.add_jobs(**kwargs)
+    assert not failures and len(ids) == 1
+    assert pbx.get_job(ids[0])["ngpus"] == 1
+    report = pbx.resource_requirements("local", ids)
+    assert report["fits"] == 1 and report["gpus_per_node"] == 1
+    assert not report["local_hardware"]["gpu_probes"][0]["binding_supported"]
+    preview, = pbx.command_lines("local", ids)["jobs"]
+    assert preview["error"] is None
+    assert "-sf gpu -pk gpu 1" in preview["command"]
+    assert "VISIBLE_DEVICES" not in preview["command"]

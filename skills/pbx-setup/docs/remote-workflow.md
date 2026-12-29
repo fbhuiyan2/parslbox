@@ -147,7 +147,9 @@ A valid destination marker takes precedence over a stray `.pbxlocal.yaml` and re
 
 Older HPC copies without a marker use direct submission. A later successful push writes the destination marker. `pbx remote` project-management commands refuse to manage the HPC copy.
 
-The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python and MCP `local_*` names are unchanged. No scheduler-free workstation profile was added.
+The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python and MCP `local_*` names are unchanged.
+
+The `local` system profile is separate from these remote-authoring projects. It uses an ordinary workstation config and database without project markers and runs on the current Linux, WSL, or macOS host. See the [local PC workflow](local-pc-workflow.md). Remote execution still uses an HPC PBS or SLURM profile and the routing above.
 
 ### Check progress and synchronize
 

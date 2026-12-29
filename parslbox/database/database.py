@@ -463,6 +463,19 @@ def revert_claims(
         return reverted
 
 
+def reconcile_workstation_run(db_path: Path, owner: str) -> dict[str, int]:
+    """Reconcile only rows still held by the stopped local run."""
+    with get_configured_connection(db_path) as con:
+        counts = {}
+        for source, target in (("Running", "Killed"), ("Submitted", "Ready"),
+                               ("Resubmitted", "Restart")):
+            clause = "" if target == "Killed" else ", sched_job_id = NULL"
+            cursor = con.execute(f"UPDATE jobs SET status = ?{clause} WHERE sched_job_id = ? AND status = ?",
+                                 (target, owner, source))
+            counts[target] = cursor.rowcount
+        return counts
+
+
 def parse_existing_parents(parents_str: Optional[str]) -> List[int]:
     """
     Parse existing parents from JSON string to list of integers.

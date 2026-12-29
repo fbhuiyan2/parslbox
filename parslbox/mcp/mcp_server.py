@@ -1,6 +1,8 @@
 import functools
 import sys
 
+from anyio import to_thread
+
 from mcp.server.fastmcp import FastMCP
 
 from parslbox.api import ParslBox
@@ -16,6 +18,7 @@ from parslbox.commands.helpers.job_id_parser import format_job_ids, group_failur
 from parslbox.mcp.schemas import (
     CommandLinesSchema,
     ResourceRequirementsSchema,
+    RunLocalSchema,
     schema_text_block,
     AddJobSchema,
     LocalInitSchema,
@@ -144,7 +147,8 @@ mcp = FastMCP(
         "- update_jobs: modify fields of one or more existing jobs (status, tag, input file, resources, dependencies, etc.). Note: app cannot be changed after job creation.\n"
         "- list_systems_and_apps: the HPC systems and app identifiers this server accepts. Read-only.\n"
         "- get_resource_requirements: how many nodes of a target system the jobs need. Read-only.\n"
-        "- get_command_lines: the MPI/srun line each job would be launched with on a target system. A preview; nothing runs.\n"
+        "- get_command_lines: launch preview for local or HPC. Nothing runs.\n"
+        "- run_local: actually run matching queued jobs on the MCP server host (not the client).\n"
         "- filter_jobs: filter jobs by status, app, tag, path, or input file and return their IDs.\n"
         "- list_jobs: list jobs with full details, with optional filtering by status, app, tag, path, or input file.\n"
         "- get_job: get a single job's full details by its ID.\n"
@@ -161,9 +165,10 @@ mcp = FastMCP(
 @mcp.tool(
     name="list_systems_and_apps",
     description=(
-        "The HPC systems and app identifiers every other tool accepts.\n\n"
+        "The built-in system profiles and available app identifiers.\n\n"
         "Systems come with the hardware that decides how a job is sized: scheduler, "
-        "cores and GPUs per node, and MPI backend. Apps are the built-ins plus "
+        "cores and GPUs per node, and MPI backend. The local profile has no scheduler; "
+        "use get_resource_requirements to probe the MCP server process. Apps are the built-ins plus "
         "whatever the bound config.yaml declares under custom_apps, so the answer "
         "follows use_database.\n\n"
         "Call this before asking the user to choose a system -- the names alone do "
@@ -173,6 +178,9 @@ mcp = FastMCP(
 def list_systems_and_apps() -> str:
     lines = []
     for s in pbx.available_systems():
+        if s["name"] == "local":
+            lines.append("local: no scheduler; dynamic hardware; runs on this server host")
+            continue
         gpus = (f"{s['gpus_per_node']}x {s['gpu_type']}" if s["gpus_per_node"]
                 else "no gpu")
         lines.append(
@@ -622,7 +630,8 @@ def update_jobs(params: UpdateJobSchema) -> str:
         "How many nodes of a target system these jobs need. Read-only: nothing "
         "is submitted and nothing in the database changes.\n\n"
         "Counts only Ready/Restart jobs and reports the rest as skipped. "
-        "'simultaneous' is every job running at once; 'optimal' is what pbx "
+        "For local, reports which jobs fit individually on the MCP server process's hardware. "
+        "For HPC, 'simultaneous' is every job running at once; 'optimal' is what pbx "
         "needs once it queues jobs behind each other."
     ),
 )
@@ -632,6 +641,11 @@ def get_resource_requirements(params: ResourceRequirementsSchema) -> str:
         req = pbx.resource_requirements(**_resolved_params(params))
     except Exception as e:
         return f"Exception occurred when sizing jobs. Exception: {e}"
+
+    if "local_hardware" in req:
+        from parslbox.commands.helpers.resource_req import local_requirement_lines
+
+        return "\n".join(local_requirement_lines(req))
 
     lines = [f"{req['system']}: {req['gpus_per_node']} GPUs/node, "
              f"{req['cores_per_node']} cores/node",
@@ -667,8 +681,8 @@ def get_resource_requirements(params: ResourceRequirementsSchema) -> str:
 @mcp.tool(
     name="get_command_lines",
     description=(
-        "The MPI/srun line each job would be launched with on a target system. "
-        "A preview only -- nothing runs, and hostnames are placeholders.\n\n"
+        "Preview local or HPC launches; nothing runs. HPC hostnames are placeholders. "
+        "Local previews assume the MCP server host is idle.\n\n"
         "Returns one line per job, so name the jobs you care about rather than "
         "asking for a whole large database."
     ),
@@ -683,13 +697,35 @@ def get_command_lines(params: CommandLinesSchema) -> str:
     rows = preview["jobs"]
     if not rows:
         return f"{preview['system']}: no jobs to preview."
-    lines = [f"{preview['system']} (hostnames are placeholders):"]
+    note = "each job on the idle MCP server host" if preview["system"] == "local" else "hostnames are placeholders"
+    lines = [f"{preview['system']} ({note}):"]
     for r in rows:
         if r["error"]:
             lines.append(f"{r['job_id']}: error: {r['error']}")
         else:
             lines.append(f"{r['job_id']} [{r['resources']}] {r['command']}")
     return "\n".join(lines)
+
+
+@mcp.tool(
+    name="run_local",
+    description=(
+        "Start matching queued jobs on the MCP server host, not the client. "
+        "This executes the registered programs and modifies job statuses. Waits for the run to stop. "
+        "Use an ordinary workstation database; HPC/Globus projects are not supported.\n\n"
+        + schema_text_block(RunLocalSchema)
+    ),
+)
+async def run_local(params: RunLocalSchema) -> str:
+    instance = pbx  # Capture the binding before yielding to other MCP calls.
+    prefix = f"db: {instance.db_path.parent.name} ({instance.db_path})\n"
+    try:
+        result = await to_thread.run_sync(functools.partial(instance.run, **params.model_dump()))
+    except Exception as e:
+        return prefix + f"Local run failed: {e}"
+    state = f"stopped ({result['reason']})" if result["interrupted"] else "finished"
+    statuses = ", ".join(f"{status}: {count}" for status, count in sorted(result["statuses"].items()))
+    return prefix + f"{result['run_id']} {state}; {statuses or 'no jobs run'}. Logs: {result['run_dir']}"
 
 
 @mcp.tool(

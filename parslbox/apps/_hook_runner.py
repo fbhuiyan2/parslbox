@@ -38,14 +38,14 @@ def _rehydrate_paths(kwargs: dict) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(
-            f"Usage: python -m parslbox.apps._hook_runner <app_name> <method_name> <args_json_path>",
+            f"Usage: python -m parslbox.apps._hook_runner <app_name> <method_name> <args_json_path> [config_path]",
             file=sys.stderr,
         )
         return 2
 
-    app_name, method_name, args_json_path = argv
+    app_name, method_name, args_json_path = argv[:3]
     args_path = Path(args_json_path)
 
     if method_name not in ALLOWED_METHODS:
@@ -76,7 +76,8 @@ def main(argv: list[str] | None = None) -> int:
             f"CUDA={os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>')} "
             f"ZE={os.environ.get('ZE_AFFINITY_MASK', '<unset>')}"
         )
-        app = get_app_instance(app_name)
+        app = (get_app_instance(app_name, config_path=Path(argv[3]))
+               if len(argv) == 4 else get_app_instance(app_name))
         method = getattr(app, method_name)
         result = method(**kwargs)
 

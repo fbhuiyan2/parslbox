@@ -85,3 +85,19 @@ class TestTheMcpSchemas:
         gone out green."""
         accepted = set(inspect.signature(getattr(ParslBox, method)).parameters)
         assert set(schema.model_fields) <= accepted
+
+
+def test_local_run_rejects_respawn_before_creating_run_directory(tmp_path):
+    path = tmp_path / "must-not-exist"
+    result = runner.invoke(app, ["run", "--config", "local", "--rundir", str(path), "--respawn", "0"])
+    assert result.exit_code != 0
+    assert "--respawn is only for HPC" in result.output
+    assert not path.exists()
+
+
+def test_hpc_run_still_requires_walltime(tmp_path):
+    path = tmp_path / "must-not-exist"
+    result = runner.invoke(app, ["run", "--config", "polaris", "--rundir", str(path)])
+    assert result.exit_code == 2
+    assert "--walltime-seconds" in result.output
+    assert not path.exists()

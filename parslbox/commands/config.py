@@ -12,11 +12,25 @@ import os
 from datetime import datetime
 
 from parslbox.utils.config_generator import ConfigGenerator, get_builtin_apps
-from parslbox.system_configs.loader import get_available_systems, get_system_config
+from parslbox.system_configs.loader import get_available_systems
+from parslbox.system_configs.local import LOCAL_PROFILE
 from parslbox.utils import path_utils
 from parslbox.database import database
 
 app = typer.Typer(invoke_without_command=True)
+
+_SYSTEM_MENU_ORDER = (
+    LOCAL_PROFILE,
+    "aurora-gpu", "aurora-tile", "polaris", "sophia", "crux",
+    "lcrc-swing", "lcrc-improv",
+    "perlmutter-gpu", "perlmutter-cpu", "perlmutter-gpu-srun",
+    "kestrel-cpu", "kestrel-gpu",
+    "pinnacles-cenvalarc",
+    "delta-gpu", "delta-h200", "delta-cpu",
+    "anvil-gpu", "anvil-ai", "anvil-cpu",
+    "bridges2-h100", "bridges2-v100", "bridges2-cpu",
+    "expanse-gpu", "expanse-cpu", "midway3-gpu", "midway3-cpu",
+)
 
 
 def config_setup(
@@ -423,15 +437,18 @@ def _select_systems(interactive: bool = False) -> List[str]:
         raise RuntimeError("Cannot prompt for systems in API mode")
     
     available_systems = get_available_systems()
-    
+    ordered = [name for name in _SYSTEM_MENU_ORDER if name in available_systems]
+    ordered.extend(name for name in available_systems if name not in _SYSTEM_MENU_ORDER)
+
     typer.secho("\nAvailable systems:", bold=True)
-    for i, sys_name in enumerate(available_systems, 1):
-        typer.echo(f"  {i}. {sys_name}")
+    for i, sys_name in enumerate(ordered, 1):
+        label = f"{sys_name} (your laptop or home workstation)" if sys_name == LOCAL_PROFILE else sys_name
+        typer.echo(f"  {i}. {label}")
     
     while True:
         try:
             input_str = typer.prompt("\nSelect systems (e.g., 1 3 5 or 'all')")
-            selected = _parse_selection(input_str, available_systems)
+            selected = _parse_selection(input_str, ordered)
             
             if not selected:
                 typer.secho("Error: At least one system must be selected.", fg=typer.colors.RED)

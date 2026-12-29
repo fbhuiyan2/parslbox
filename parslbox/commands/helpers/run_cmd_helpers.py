@@ -1,4 +1,5 @@
 import logging
+import math
 import json
 import signal
 import sys
@@ -20,6 +21,8 @@ _RESTART_BANNER_TEMPLATE = (
 
 def _fmt_remaining_walltime(s: float) -> str:
     """Format remaining walltime seconds as HH:MM:SS (clamped at 0)."""
+    if math.isinf(s) and s > 0:
+        return "unlimited"
     s = max(0, int(s))
     h, rem = divmod(s, 3600)
     m, sec = divmod(rem, 60)

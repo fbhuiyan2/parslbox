@@ -229,13 +229,17 @@ def _format_resource_string(job: dict) -> str:
 def _print_resource_requirements(jobs: list, system_name: str):
     """Print resource requirement analysis for jobs against a target system."""
     from parslbox.commands.helpers.resource_req import (
-        UnknownSystemError, compute_requirements,
+        ResourceAnalysisError, compute_requirements, local_requirement_lines,
     )
 
     try:
         req = compute_requirements(jobs, system_name)
-    except UnknownSystemError as e:
+    except ResourceAnalysisError as e:
         console.print(f"\n[red]{e}[/red]")
+        return
+
+    if "local_hardware" in req:
+        console.print("\n".join(local_requirement_lines(req)), markup=False)
         return
 
     console.print()
@@ -326,12 +330,12 @@ def _print_cpu_analysis(cpu: dict):
 def _print_cmdline(jobs: list, system_name: str):
     """Print MPI/srun command line preview for jobs."""
     from parslbox.commands.helpers.resource_req import (
-        UnknownSystemError, build_command_lines,
+        ResourceAnalysisError, build_command_lines,
     )
 
     try:
         preview = build_command_lines(jobs, system_name)
-    except UnknownSystemError as e:
+    except ResourceAnalysisError as e:
         console.print(f"\n[red]{e}[/red]")
         return
 
@@ -343,9 +347,13 @@ def _print_cmdline(jobs: list, system_name: str):
             table.add_row(str(row["job_id"]), row["resources"] or "?",
                           f"[red]{row['error']}[/red]")
         else:
-            table.add_row(str(row["job_id"]), row["resources"], row["command"])
+            if system_name == "local":
+                from rich.text import Text
+                table.add_row(str(row["job_id"]), row["resources"], Text(row["command"]))
+            else:
+                table.add_row(str(row["job_id"]), row["resources"], row["command"])
 
     console.print()
-    console.print(f"[bold]Command line preview for {system_name}[/bold] "
-                  f"(hostnames are placeholders):")
+    note = "each job on an idle workstation" if system_name == "local" else "hostnames are placeholders"
+    console.print(f"[bold]Command line preview for {system_name}[/bold] ({note}):")
     console.print(table)

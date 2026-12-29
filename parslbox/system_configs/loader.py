@@ -1,6 +1,7 @@
 from pathlib import Path
 from parsl.config import Config
 from parslbox.system_configs.base_sysconf import SystemConfig
+from parslbox.system_configs.local import LOCAL_PROFILE, LocalSystemConfig
 
 # Import the system configuration classes
 from parslbox.system_configs.polaris import PolarisConfig
@@ -60,6 +61,7 @@ CONFIG_FACTORIES = {
     "bridges2-cpu": Bridges2CpuConfig,
     "bridges2-v100": Bridges2V100Config,
     "bridges2-h100": Bridges2H100Config,
+    LOCAL_PROFILE: LocalSystemConfig,
     # To add a new system, create its module and add it here.
 }
 
@@ -127,9 +129,8 @@ def get_system_config(name: str) -> SystemConfig:
 def get_system_specs() -> list[dict]:
     """Name and hardware specs for every configured system.
 
-    Read off the class attributes rather than an instance: these are plain
-    class constants, so constructing eleven configs to read five of them
-    each buys nothing.
+    HPC profiles have static specs. The local profile has no scheduler and
+    reports unknown capacities here; discovery never probes the host.
 
     Returns:
         list[dict]: One dict per system with 'name', 'scheduler',
@@ -140,9 +141,9 @@ def get_system_specs() -> list[dict]:
         {
             "name": name,
             "scheduler": cls.SCHEDULER,
-            "cores_per_node": cls.CORES_PER_NODE,
-            "gpus_per_node": cls.GPUS_PER_NODE,
-            "gpu_type": cls.GPU_TYPE,
+            "cores_per_node": None if name == LOCAL_PROFILE else cls.CORES_PER_NODE,
+            "gpus_per_node": None if name == LOCAL_PROFILE else cls.GPUS_PER_NODE,
+            "gpu_type": None if name == LOCAL_PROFILE else cls.GPU_TYPE,
             "mpi_backend": cls.MPI_BACKEND,
         }
         for name, cls in CONFIG_FACTORIES.items()

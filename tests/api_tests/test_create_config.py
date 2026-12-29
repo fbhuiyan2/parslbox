@@ -187,3 +187,11 @@ class TestTheDatabase:
         ParslBox.create_config(target, ["crux"], force=True)
 
         assert database.get_jobs_by_ids(own_db, [job_id])
+
+
+def test_api_can_generate_local_only_config(target):
+    result = ParslBox.create_config(target, ["local"], ["lammps", "python"])
+    assert result["systems_selected"] == ["local"]
+    config = _written(result)
+    assert "local" in config and "schedulers" not in config
+    assert "local" in config["lammps"] and "local" in config["python"]

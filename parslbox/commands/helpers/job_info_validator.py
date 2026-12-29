@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 from parslbox.apps.app_registry import get_app_config, is_app_registered, get_registered_apps
 from parslbox.system_configs.loader import get_system_config
+from parslbox.system_configs.local import LocalSystemConfig
 from parslbox.database import database
 
 
@@ -197,6 +198,18 @@ def validate_resource_parameters(
     if system_config is None:
         raise ValidationError("System configuration is required for resource validation")
     
+    if isinstance(system_config, LocalSystemConfig):
+        if nnodes != 1:
+            raise ValidationError("The local profile supports exactly one node.")
+        try:
+            backends = system_config.hardware.gpu_backends
+        except (OSError, ValueError) as exc:
+            raise ValidationError(str(exc)) from exc
+        if len(backends) > 1 and node_occupancy is None:
+            raise ValidationError(
+                "Multiple local GPU backends detected; GPU backend selection is not available yet. "
+                "Set node occupancy for a CPU-only job.")
+
     gpus_per_node = system_config.GPUS_PER_NODE
     
     # Determine final resource parameters

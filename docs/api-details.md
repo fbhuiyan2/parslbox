@@ -16,7 +16,7 @@ pbx = ParslBox(
 
 The constructor requires an existing config file and initializes an ordinary database when it is missing. Run `pbx config` first or use `ParslBox.create_config(...)`. It checks the database filename when either project marker is beside the selected database and validates an HPC `.pbxremote.yaml` destination before database initialization. It does not fully validate an authoring `.pbxlocal.yaml` location at construction. A missing HPC database is not created by the constructor.
 
-`db_path` and `config_path` select the instance's authoring database and config. Direct submission validates against those files and writes both paths into `submit.sh`. Authoring-project submission instead uses the HPC database and the recorded `remote_config`; when that is unset, the endpoint uses its existing `PBX_CONFIG_PATH` or default config. Both explicit paths must be absolute. Relative paths are rejected because an allocation can resolve them against a different working directory.
+`db_path` and `config_path` select the instance's database and config. Local registration, previews, and `run()` use those same instance paths on the current host. Use an ordinary workstation DB without remote-project markers, not a remote-authoring or endpoint DB. Direct HPC submission validates against those files and writes both paths into `submit.sh`. Authoring-project submission instead uses the HPC database and the recorded `remote_config`; when that is unset, the endpoint uses its existing `PBX_CONFIG_PATH` or default config. Both explicit paths must be absolute. Relative paths are rejected because an allocation can resolve them against a different working directory.
 
 `PBX_DB_PATH` and `PBX_CONFIG_PATH` supply import-time defaults. Later environment changes do not rebind an existing instance. Pass explicit paths when one process targets multiple projects.
 
@@ -36,7 +36,7 @@ from parslbox.api import ParslBoxError, ValidationError, JobNotFoundError
 | Method | Purpose |
 |---|---|
 | `create_config(path, systems, apps=None, force=False)` | Write a config and initialize its database without prompts. |
-| `available_systems()` | List registered systems and hardware. |
+| `available_systems()` | List registered systems and capacity metadata without probing `local` hardware. |
 | `builtin_apps()` | List built-in app identifiers. |
 | `available_apps()` | List built-in and custom apps for this config. |
 | `add_jobs(paths, app, config, ...)` | Register job directories. |
@@ -48,8 +48,8 @@ from parslbox.api import ParslBoxError, ValidationError, JobNotFoundError
 | `remove_job(job_id)` | Remove one row and return a Boolean. |
 | `remove_jobs(job_ids)` | Remove many rows atomically. |
 | `remove_all_jobs()` | Remove every row and return the count. |
-| `resource_requirements(system, job_ids=None)` | Estimate node requirements without submitting. |
-| `command_lines(system, job_ids=None)` | Preview MPI or srun commands. |
+| `resource_requirements(system, job_ids=None)` | Estimate HPC nodes or check individual `local` resource fit without submitting. |
+| `command_lines(system, job_ids=None)` | Build read-only HPC or `local` launch previews without submitting. |
 | `qsub(...)` | Generate and submit a PBS batch. |
 | `sbatch(...)` | Generate and submit a SLURM batch. |
 | `qdel(jobid, grace=30)` | Cancel PBS with a grace period and reconciliation. |
@@ -58,7 +58,7 @@ from parslbox.api import ParslBoxError, ValidationError, JobNotFoundError
 | `local_status(check_remote=True)` | Report project drift and endpoint health. |
 | `local_push(...)` | Push the authoring database and optional directories. |
 | `local_pull(force=False)` | Pull the HPC database over the authoring copy. |
-| `run(...)` | Reserved method that raises `NotImplementedError`. |
+| `run(config, run_dir=None, apps=None, tags=None, retries=0, walltime_seconds=None, dynamic=True, loglevel="info")` | Run `local` jobs on this host and block until the runner exits. |
 
 ## Configuration and discovery
 
@@ -74,13 +74,17 @@ result = ParslBox.create_config(
 
 `path` and `systems` are required. `path` is a directory, with `.` and `~` supported. `apps=None` or an empty list selects `["python"]`. Names are validated before files are written.
 
+`systems` accepts `local` alone or alongside HPC names. Local blocks omit scheduler, batch, and module setup boilerplate and default apps to `launcher: direct`. Mixed configs preserve the existing HPC blocks. Normal app executable and environment settings still apply. Discovery and config generation do not probe local hardware. See [config-file.md](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/config-file.md#local-profile) and the [local PC workflow](local-pc-workflow.md).
+
 An existing config raises `ValidationError` unless `force=True`. The force path renames it to `config.yaml.backup.<timestamp>` and reports the backup in `backed_up`; it does not delete the old file.
 
 The result contains `config_path`, `db_path`, `db_from_env`, `config_env_var`, `systems_selected`, `apps_selected`, and `backed_up`. Database creation is independent of the config directory. It uses `PBX_DB_PATH` when set and `~/.parslbox` otherwise. An existing database is left unchanged.
 
 ### Discovery methods
 
-`available_systems()` and `builtin_apps()` are static methods and need no config file. The former returns dictionaries with `name`, `scheduler`, `cores_per_node`, `gpus_per_node`, `gpu_type`, and `mpi_backend`. CPU-only systems report zero GPUs and `gpu_type=None`.
+`available_systems()` and `builtin_apps()` are static methods and need no config file. The former returns dictionaries with `name`, `scheduler`, `cores_per_node`, `gpus_per_node`, `gpu_type`, and `mpi_backend`. HPC registry values are static. CPU-only HPC systems report zero GPUs and `gpu_type=None`.
+
+The `local` entry reports `scheduler=None` and `cores_per_node`, `gpus_per_node`, and `gpu_type` as `None`. Local capacities are dynamic. API and MCP discovery do not probe the host. Registration, sizing, previews, and execution detect hardware only when those operations need it.
 
 `available_apps()` is an instance method. It returns `{"builtin": [...], "custom": [...]}` using the instance's `config_path`. Custom apps come from `custom_apps` in that file. Built-in names take precedence over conflicting custom names.
 
@@ -107,6 +111,8 @@ The return value is `(successful_ids, failures, msg_log)`. `failures` contains `
 `parents` is a list of integer IDs. ID ranges are a CLI convention, not an `add_jobs()` argument. `parent_tag` currently adds only jobs already marked `Done` at registration as parent IDs. It does not enroll pending jobs with that tag or add later completions. When no matching `Done` jobs exist, it returns a warning and adds no tag-derived parents. The CLI and MCP descriptions are broader than the implementation. Use explicit `parents` IDs for pending dependencies. `app_args` appends to the resolved input, including a default input. It is ignored when the app resolves to no input, so an explicit `input_file` is not universally required.
 
 Resource validation is shared with the CLI. Multi-node jobs receive whole nodes. A single-node GPU-system job can receive all GPUs when neither `ngpus` nor `node_occupancy` is supplied. Do not combine positive `ngpus` with CPU occupancy. See [commands.md](commands.md#pbx-add) for the command-line forms and examples.
+
+For `config="local"`, exactly one node is allowed. Positive `ngpus` requests a GPU budget. Any supplied positive `node_occupancy`, or CLI `--nocc`, selects CPU mode and controls admission rather than CPU affinity. Do not combine positive `ngpus` with CPU occupancy. With both omitted, no usable backend means full CPU and exactly one usable backend requests all its GPUs. Mixed backends require explicit CPU mode such as `node_occupancy=1.0`, with no GPU backend selection. A job requesting all GPUs reserves the full node and runs alone in the ParslBox queue.
 
 ### `update_jobs`
 
@@ -158,11 +164,13 @@ count = pbx.remove_all_jobs()
 
 ## Read-only analyses
 
-`resource_requirements(system, job_ids=None)` implements the data behind `pbx info --req`. It returns `system`, `gpus_per_node`, `cores_per_node`, `schedulable`, `skipped`, and `gpu`, `cpu`, and `total` blocks when applicable. Only `Ready` and `Restart` jobs are sized. Other statuses are counted under `skipped`.
+`resource_requirements(system, job_ids=None)` implements the data behind `pbx info --req`. For HPC systems, it returns `system`, `gpus_per_node`, `cores_per_node`, `schedulable`, `skipped`, and `gpu`, `cpu`, and `total` blocks when applicable. Only `Ready` and `Restart` jobs are sized. Other statuses are counted under `skipped`.
 
-`command_lines(system, job_ids=None)` implements `pbx info --cmdline`. It returns `system` and a `jobs` list whose rows contain `job_id`, `app`, `resources`, `command`, and `error`. It previews every supplied job, regardless of status. Hostnames are placeholders. Temporary rankfiles and wrappers are removed before return, so their paths are not durable artifacts.
+For `system="local"`, the result also contains `local_hardware`, `fits`, and `incompatible`. The inventory reports each GPU backend separately. Local sizing checks individual resource compatibility rather than HPC node packing and is not proof that a job can run. Capacity reflects the process calling the method. MCP `get_resource_requirements` measures the MCP server process, not the client. CPU capacity is the visible logical CPU count. Sizing does not assign devices. See [hpc-systems.md](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/hpc-systems.md#local-profile) for probes and platform-specific limits.
 
-Neither method submits work or changes the database. An unknown system raises `ValidationError`.
+`command_lines(system, job_ids=None)` implements `pbx info --cmdline` and MCP `get_command_lines` for HPC and `local` systems. It returns `system` and a `jobs` list whose rows contain `job_id`, `app`, `resources`, `command`, and `error`. It previews every supplied job, regardless of status. HPC hostnames are placeholders. Temporary HPC rankfiles and wrappers are removed before return, so their paths are not durable artifacts.
+
+Local previews build a command and runtime mask for an idle host. They can fail to predict which GPU is free at actual dispatch and do not reproduce environment-file or hook orchestration. MCP local previews measure and render on the server host. Neither analysis method submits work or changes the database. An unknown system raises `ValidationError`.
 
 ## PBS and SLURM submission
 
@@ -182,6 +190,8 @@ result = pbx.qsub(
 ```
 
 `qsub()` and `sbatch()` require `config`, `job_name`, `queue`, `select`, and `walltime`. `project=None` is optional. Other shared arguments are `rundir=None`, `apps=None`, `tags=None`, `retries=0`, `loglevel="info"`, `sched_opts=None`, `dynamic=True`, `respawn=None`, and `push_dirs=False`.
+
+`config="local"` is rejected by `qsub()`, `sbatch()`, and their MCP submission tools because they are scheduler-submission interfaces. Use `run(config="local")` or `pbx run --config local` for workstation execution.
 
 Python callers pass lists for `apps` and `tags`. The CLI accepts comma-separated strings. PBS `select` accepts a select specification. SLURM `select` is a node count and `queue` is a partition. Walltime defaults to minutes and accepts `h` and `d` suffixes.
 
@@ -209,9 +219,11 @@ The selected database determines the route:
 - A valid HPC marker overrides a stray authoring marker and reports a warning. Check `result.get("warnings", [])` or the `ValidationError` text.
 - `push_dirs=True` additionally sends matching authoring-project directories through Globus Transfer before remote submission.
 
-The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python and MCP `local_*` names are unchanged. For older Python calls that passed `no_local` positionally, delete that argument and pass every following optional argument, including `push_dirs`, by keyword. No scheduler-free workstation profile was added.
+The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python and MCP `local_*` names are unchanged. For older Python calls that passed `no_local` positionally, delete that argument and pass every following optional argument, including `push_dirs`, by keyword.
 
-## Cancellation
+The `local` system profile is separate from remote-authoring projects. Remote execution still requires an HPC scheduler.
+
+## HPC cancellation
 
 `qdel(jobid, grace=30)` sends SIGTERM through `qsig`, waits, and then runs `qdel`. `scancel(jobid, grace=30)` uses `scancel --signal=TERM --batch` before the hard cancel.
 
@@ -258,4 +270,30 @@ The first directory push detects and saves `transfer_remote_root`. Setting it in
 
 ## `run`
 
-`ParslBox.run(...)` is a placeholder and raises `NotImplementedError`. Use the `pbx run` CLI inside an allocation, normally through the script generated by `qsub()` or `sbatch()`. The CLI exposes the full walltime, dispatch, restart, and respawn controls.
+```text
+run(config, run_dir=None, apps=None, tags=None, retries=0,
+    walltime_seconds=None, dynamic=True, loglevel="info")
+```
+
+`config` must be `"local"`. Other profiles raise `NotImplementedError` and direct the caller to `pbx run` inside an HPC allocation. The method uses this instance's `db_path` and `config_path`, starts an isolated local runner, and blocks until that runner exits. Registered application code executes on the current host. `apps` and `tags` are optional lists of filters. `run_dir` selects the log directory. Local walltime is optional, positive when supplied, and checked at checkpoints rather than enforced as a hard deadline. See [pbx-run-details.md](pbx-run-details.md#local-workstation-runs).
+
+```python
+result = pbx.run(
+    config="local",
+    tags=["local-cpu-demo"],
+    run_dir="/absolute/path/to/run",
+)
+```
+
+The returned dictionary contains the following fields.
+
+| Field | Meaning |
+|---|---|
+| `run_id` | Unique `local_<uuid>` owner ID for the run |
+| `run_dir` | Run directory as a string |
+| `statuses` | Status counts for rows carrying this run's owner ID |
+| `interrupted` | Whether a checkpoint stopped the run |
+| `reason` | Recorded stop reason, or `None` |
+| `signal` | Received signal number, or `None` |
+
+A caller or request timeout does not guarantee cancellation. Inspect job statuses and `log.pbx` before retrying. Local execution requires an ordinary workstation database without remote-project markers.

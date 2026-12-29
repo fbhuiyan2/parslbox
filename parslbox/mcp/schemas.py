@@ -1,15 +1,17 @@
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from typing import List, Optional, Union
+from typing import List, Literal, Optional, Union
 
 from parslbox.apps.app_registry import APP_FACTORY
 from parslbox.system_configs.loader import get_available_systems
+from parslbox.system_configs.local import LOCAL_PROFILE
 
 # Built from the registries at import, not retyped. These lists appeared in
 # five descriptions by hand and had already drifted -- 'orca' was missing from
 # the app list, so no agent could learn the app existed.
 _SYSTEMS = ", ".join(f"'{s}'" for s in get_available_systems())
+_HPC_SYSTEMS = ", ".join(f"'{s}'" for s in get_available_systems() if s != LOCAL_PROFILE)
 _BUILTIN_APPS = ", ".join(f"'{a}'" for a in APP_FACTORY)
 
 
@@ -111,7 +113,8 @@ class AddJobSchema(McpSchema):
         ),
     )
     config: str = Field(
-        description=f"The name of the configuration to use. Options are {_SYSTEMS}.",
+        description=(f"System profile. Options: {_SYSTEMS}. "
+                     "local supports one node and sizes against the MCP server process."),
     )
     tag: Optional[str] = Field(
         default=None,
@@ -280,7 +283,8 @@ class ResourceRequirementsSchema(McpSchema):
     """Schema for sizing jobs against a target system."""
 
     system: str = Field(
-        description=f"Target system. Options are {_SYSTEMS}.",
+        description=(f"Target profile. Options: {_SYSTEMS}. "
+                     "local checks fit on the MCP server process, not the client."),
     )
 
     job_ids: Optional[JobIdTokens] = Field(
@@ -300,7 +304,7 @@ class CommandLinesSchema(McpSchema):
     """Schema for previewing the launch command of jobs on a target system."""
 
     system: str = Field(
-        description=f"Target system. Options are {_SYSTEMS}.",
+        description=f"System for preview. Options: {_SYSTEMS}. Local uses the server host.",
     )
 
     job_ids: Optional[JobIdTokens] = Field(
@@ -315,11 +319,24 @@ class CommandLinesSchema(McpSchema):
     _check = field_validator("job_ids")(_check_optional_job_id_tokens)
 
 
+class RunLocalSchema(McpSchema):
+    """Run jobs locally on the MCP server host, not on the client."""
+
+    config: Literal["local"] = Field(default="local", description="Workstation profile; no batch scheduler.")
+    run_dir: Optional[Path] = Field(default=None, description="Runner log directory on the server host.")
+    apps: Optional[List[str]] = Field(default=None, description="Only these app names; omit for all.")
+    tags: Optional[List[str]] = Field(default=None, description="Only these job tags; omit for all.")
+    retries: int = Field(default=0, ge=0, description="Parsl retries per failed task.")
+    walltime_seconds: Optional[int] = Field(default=None, gt=0, description="Optional local deadline in seconds.")
+    dynamic: bool = Field(default=True, description="Discover newly runnable jobs during the run.")
+    loglevel: str = Field(default="info", description="Runner logging level: debug, info, warning, error, critical.")
+
+
 class QSubSchema(McpSchema):
     """Schema for generating and submitting a PBS job via ParslBox."""
 
     config: str = Field(
-        description=f"The name of the configuration to use. Options are {_SYSTEMS}.",
+        description=f"HPC submission profile. Options: {_HPC_SYSTEMS}. local is not accepted.",
     )
 
     job_name: str = Field(
@@ -418,7 +435,7 @@ class SBatchSchema(McpSchema):
     """Schema for generating and submitting a SLURM job via ParslBox."""
 
     config: str = Field(
-        description=f"The name of the configuration to use. Options are {_SYSTEMS}.",
+        description=f"HPC submission profile. Options: {_HPC_SYSTEMS}. local is not accepted.",
     )
 
     job_name: str = Field(

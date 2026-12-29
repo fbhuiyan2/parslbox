@@ -18,6 +18,7 @@ from parslbox.commands.helpers.qsub_cmd_helpers import (
     load_config,
 )
 from parslbox.commands.helpers.sched_opts_helpers import merge_sched_opts
+from parslbox.system_configs.local import LOCAL_PROFILE
 
 
 class ValidationError(Exception):
@@ -297,6 +298,11 @@ def _submission_jobs(db_path, apps, tags, validate_runnable):
     return tags, matched_count, matched_apps
 
 
+def _require_scheduler_profile(config_name: str) -> None:
+    if config_name == LOCAL_PROFILE:
+        raise ValidationError("The local profile cannot use qsub or sbatch. Use pbx run --config local.")
+
+
 def submit_job(
     config_name: str,
     job_name: str,
@@ -325,6 +331,7 @@ def submit_job(
     from parslbox.local.transfer import TransferError
     from parslbox.utils import path_utils
 
+    _require_scheduler_profile(config_name)
     if respawn is not None and respawn < 0:
         raise ValidationError(f"--respawn must be >= 0, got {respawn}.")
     try:
@@ -421,6 +428,7 @@ def submit_job_here(
         ValidationError: If configuration is invalid, or if respawn is negative.
         FileNotFoundError: If submit command is not found
     """
+    _require_scheduler_profile(config_name)
     if respawn is not None and respawn < 0:
         raise ValidationError(
             f"--respawn must be >= 0, got {respawn}."

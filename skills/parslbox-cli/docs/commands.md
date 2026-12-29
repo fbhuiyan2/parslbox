@@ -2,7 +2,15 @@
 
 Reference for the `pbx` CLI. Short aliases appear beside long flags where both exist.
 
-`pbx qsub` and `pbx sbatch` generate `submit.sh` and submit it to the scheduler. The script normally invokes `pbx run` inside the allocation.
+`pbx qsub` and `pbx sbatch` generate `submit.sh` and submit it to the scheduler. The script normally invokes `pbx run` inside the allocation. The `local` profile instead runs one-node jobs directly on the current Linux, WSL, or macOS host. See the [local PC workflow](local-pc-workflow.md) for an isolated setup and a copyable example.
+
+| Route | Execution host | Entry point |
+|---|---|---|
+| Workstation | Current Linux, WSL, or macOS host | `pbx run --config local` |
+| Direct HPC | PBS or SLURM allocation | `pbx qsub` or `pbx sbatch` |
+| Remote authoring | Remote HPC system through Globus Compute | `pbx remote` with `pbx qsub` or `pbx sbatch` |
+
+Workstation runs use an ordinary database without remote-project markers. HPC and remote-authoring routes retain their scheduler and synchronization contracts.
 
 ## Quick reference
 
@@ -11,18 +19,20 @@ Reference for the `pbx` CLI. Short aliases appear beside long flags where both e
 | [`pbx config`](#pbx-config) | Create or reconfigure a config and database. |
 | [`pbx add`](#pbx-add) | Register job directories, resources, tags, and dependencies. |
 | [`pbx ls`](#pbx-ls) | List jobs with filters and row limits. |
-| [`pbx info`](#pbx-info) | Show job fields, resource estimates, and launch commands. |
+| [`pbx info`](#pbx-info) | Show job fields, resource estimates, and read-only HPC or `local` launch previews. |
 | [`pbx filter`](#pbx-filter) | Print matching IDs for shell composition. |
 | [`pbx update`](#pbx-update) | Edit job fields and dependencies. |
 | [`pbx rm`](#pbx-rm) | Delete jobs by ID or range. |
 | [`pbx qsub` / `pbx sbatch`](#pbx-qsub--pbx-sbatch) | Generate and submit a PBS or SLURM batch. |
 | [`pbx qdel` / `pbx scancel`](#pbx-qdel-jobid--pbx-scancel-jobid) | Cancel a batch with a grace period and database reconciliation. |
 | [`pbx remote`](#pbx-remote) | Manage an authoring project for a remote HPC machine. |
-| [`pbx run`](#pbx-run-internal) | Run the in-allocation engine, normally from a generated script. |
+| [`pbx run`](#pbx-run-internal) | Run the in-allocation HPC engine or execute `local` jobs directly on the workstation. |
 
 ## `pbx config`
 
 The interactive wizard selects a config path, systems, and apps, then initializes a database.
+
+Select `local` alone or with HPC systems. Profile listing and config generation do not probe hardware. Local blocks omit scheduler, batch, and module setup boilerplate. HPC blocks are generated as before. Use an ordinary workstation DB for local registration and execution, not a remote-authoring or endpoint DB.
 
 ```bash
 pbx config                  # default or PBX_CONFIG_PATH location
@@ -49,6 +59,9 @@ Resource rules:
 - A single-node job on a GPU system receives all GPUs when neither `--ngpus` nor `--nocc` is given.
 - Do not combine a positive `--ngpus` with `--nocc`. The CLI asks about the conflict, and shared validation rejects conflicting programmatic requests.
 - Multi-node jobs receive whole nodes. CPU occupancy is forced to `1.0`, and GPU placement uses the system's per-node GPU count. Use counts compatible with that whole-node allocation.
+- `local` supports exactly one node. Positive `--ngpus` requests a GPU budget. Any supplied `--nocc` selects CPU mode, with the fraction controlling admission rather than CPU affinity.
+- When neither `--ngpus` nor `--nocc` is supplied, no usable backend means full CPU and exactly one usable backend requests all its GPUs. A job requesting all GPUs reserves the full node and runs alone in the ParslBox queue.
+- Mixed GPU backends require explicit CPU selection such as `--nocc 1`. ParslBox does not select a GPU backend on mixed-backend hosts.
 - `--args` appends arguments to the input invocation, as in `python script.py --flag value`.
 
 ```bash
@@ -114,8 +127,10 @@ Show job fields for IDs and ranges such as `1-5 8 14-20`. ID is included when fi
 
 Analysis options are long-form only:
 
-- `--req SYSTEM` estimates simultaneous and optimal node requirements.
-- `--cmdline SYSTEM` previews the MPI/srun command without running it.
+- `--req SYSTEM` estimates simultaneous and optimal node requirements on HPC systems. `--req local` reports calling-process capacity, per-backend GPU inventory, and individual resource compatibility. Local sizing is not proof that a job can run.
+- `--cmdline SYSTEM` previews an HPC MPI/srun command or a `local` launch command without running it. Both previews are read-only with respect to submission and the database.
+
+Local sizing and previews detect the process invoking the command. CPU capacity is its visible logical CPU count. A local preview assumes an idle host, may not predict which GPU is free at actual dispatch, and does not reproduce environment-file or hook orchestration. See [hpc-systems.md](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/hpc-systems.md#local-profile) for runtime masks and platform-specific limits.
 
 ```bash
 pbx info 1
@@ -124,6 +139,8 @@ pbx info 1-5 8 --path -g -e -P
 pbx info 1 -r
 pbx info 1-10 --req polaris
 pbx info 5 --cmdline aurora-tile
+pbx info 1 --req local
+pbx info 1 --cmdline local
 ```
 
 ## `pbx filter`
@@ -192,6 +209,7 @@ Generate `submit.sh` and submit it to PBS or SLURM.
 
 Submission behavior:
 
+- `local` is rejected by both `pbx qsub` and `pbx sbatch` because they are scheduler-submission commands. Use `pbx run --config local` on the workstation or select an HPC profile for PBS or SLURM.
 - `--walltime` uses minutes by default and accepts `h` and `d` suffixes, including `90`, `4.25h`, and `3.5d`.
 - `--retries N` passes the per-task retry count to Parsl.
 - Each `--sched-opts` value is a complete directive line, including `#PBS` or `#SBATCH`. Repeat the flag for multiple directives. Matching template keys are overridden and new directives are appended.
@@ -282,17 +300,20 @@ pbx ls
 
 The copy supplies `run_a/run.py` locally; replace `/path/to/parslbox` with your checkout. Before submission, the corresponding `<remote_root>/run_a/run.py` must exist on HPC. Copy the job directory there first, or configure Transfer and add `--push-dirs` to `pbx qsub`.
 
-The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python/MCP `local_*` names are unchanged. No scheduler-free workstation profile was added.
+The CLI command is `pbx remote` only. `--no-local` and `no_local` were removed. Python/MCP `local_*` names are unchanged.
+
+The `local` system profile is separate from remote-authoring projects. It uses an ordinary workstation database without project markers and runs on the current host. Remote execution still requires an HPC scheduler.
 
 ## `pbx run` (internal)
 
-The generated batch script invokes this engine. Direct use is intended for someone already inside an allocation who can supply its required arguments. See [pbx-run-details.md](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/pbx-run-details.md) for the complete runtime contract.
+For HPC, the generated batch script invokes this engine inside an allocation. Direct HPC use requires the allocation and its required arguments. For a workstation, `pbx run --config local` executes matching jobs directly on the current host without a batch scheduler. See the [local PC workflow](local-pc-workflow.md) and [runtime details](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/pbx-run-details.md#local-workstation-runs).
 
-- `--config/-c` and `--walltime-seconds` are required. Submission generates the walltime value.
-- `--run-dir` and `--rundir` are equivalent. New scripts use `--rundir`.
+- `--config/-c` is required. `--walltime-seconds` is required for HPC and optional for `local`. Local walltime must be positive when supplied, and omission means unlimited.
+- `--run-dir` and `--rundir` are equivalent and optional. New scripts use `--rundir`.
 - `--apps/-a` and `--tags/-t` accept comma-separated filters.
 - `--dynamic` is the default. `--static` claims the initial set once. A no-idle exit can leave ineligible rows in `Ready` or `Restart` for a later run.
 - `--retries` defaults to `0`; `--loglevel` defaults to `info`.
 - `--flush-interval` defaults to `150` but is inactive. The status buffer flushes once per dispatch pass.
-- Walltime shutdown starts 30 seconds before expiry, or 90 seconds before expiry whenever `--respawn` is present, including zero.
-- `--respawn` is set by the generated submission path. Do not start a chain by invoking `pbx run` directly. `restart()` handling is independent of this flag and runs for each `Restart` job that reaches dispatch.
+- HPC walltime shutdown starts 30 seconds before expiry, or 90 seconds before expiry whenever `--respawn` is present, including zero. Local walltime is checked at runner checkpoints and is not a hard deadline.
+- Local runs reject `--respawn`. For HPC, the generated submission path sets `--respawn`. Do not start a chain by invoking `pbx run` directly. `restart()` handling is independent of this flag and runs for each `Restart` job that reaches dispatch.
+- GPU counts are registered with `pbx add`. `pbx run` has no `--ngpus` option.

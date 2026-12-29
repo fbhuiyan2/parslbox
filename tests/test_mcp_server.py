@@ -1035,6 +1035,7 @@ class TestMcpSchemasTrackTheApi:
         "LocalPullSchema": "local_pull",
         "ResourceRequirementsSchema": "resource_requirements",
         "CommandLinesSchema": "command_lines",
+        "RunLocalSchema": "run",
         "CancelJobSchema": "qdel",
     }
 
@@ -1339,3 +1340,40 @@ class TestSubmitToolsAdvertiseTheEnvSetupWarning:
         for name, desc in self._descriptions().items():
             assert "pbx_python_env_setup" in desc, name
             assert "command not found" in desc, name
+
+
+def test_mcp_local_catalog_registration_and_sizing(tmp_path, monkeypatch):
+    from parslbox.api import ParslBox
+    from parslbox.mcp import mcp_server as server
+    from parslbox.mcp.schemas import AddJobSchema, ResourceRequirementsSchema
+    from parslbox.utils import local_hardware as hw
+
+    detected = []
+
+    def detect():
+        detected.append(True)
+        return hw.LocalHardware("macos", 8, (hw.GPUProbe("metal", "available", (
+            hw.GPUDevice("metal-id", "Apple GPU"),)),))
+
+    monkeypatch.setattr(hw, "detect_local_hardware", detect)
+    api = ParslBox(db_path=tmp_path / "job.db")
+    monkeypatch.setattr(server, "pbx", api)
+    assert "local: no scheduler; dynamic hardware" in server.list_systems_and_apps()
+    assert not detected
+    args = dict(paths=[str(tmp_path)], app="lammps", config="local", ngpus=1)
+    assert "exactly one node" in server.add_jobs(AddJobSchema(**args, nnodes=2))
+    assert not detected
+    assert "Successfully added 1 job" in server.add_jobs(AddJobSchema(**args))
+    assert "budget only; no device binding" in server.get_resource_requirements(
+        ResourceRequirementsSchema(system="local"))
+    assert len(detected) == 2
+
+
+@pytest.mark.parametrize("tool,schema", [("submit_pbs_job", "QSubSchema"),
+                                         ("submit_slurm_job", "SBatchSchema")])
+def test_mcp_rejects_local_scheduler_submission(tool, schema):
+    from parslbox.mcp import mcp_server as server, schemas
+
+    params = getattr(schemas, schema)(config="local", job_name="test", queue="debug",
+                                    select="1", walltime=5)
+    assert "local profile cannot use qsub or sbatch" in getattr(server, tool)(params)

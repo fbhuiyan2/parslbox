@@ -308,3 +308,9 @@ class TestMalformedEnvSetupIsATypedApiError:
                          select="1", walltime=10, project="proj",
                          apps=["lammps-kk"], tags=["prod-run"])
             mock_run.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["qsub", "sbatch"])
+def test_api_rejects_local_scheduler_submission(pbx, method):
+    with pytest.raises(ValidationError, match="local profile cannot use qsub or sbatch"):
+        getattr(pbx, method)(config="local", job_name="test", queue="debug", select="1", walltime=5)

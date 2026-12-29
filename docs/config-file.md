@@ -4,6 +4,29 @@
 
 Create a config with `pbx config` or `ParslBox.create_config(...)`. Both use the same generator.
 
+## Local profile
+
+`pbx config` and `ParslBox.create_config(...)` accept `local` alone or in a mixed `systems` list with HPC profiles. The profile targets native Linux, WSL, and macOS. It supports job registration, read-only sizing and launch previews, and direct one-node execution.
+
+Use an ordinary workstation DB without remote-project markers. Listing profiles and generating a config do not probe local hardware. Local system and app blocks omit HPC scheduler and batch templates, `pbx_python_env_setup`, and module purge/reset setup blocks. Mixed configs retain the existing HPC blocks unchanged.
+
+Activate the Python environment on the workstation before running `pbx`. Local blocks intentionally have no scheduler activation placeholder. Compiled apps need an absolute `executable_path`. Python and Julia use the active interpreter. Normal `environment_setup` and job environment files supply application settings.
+
+A local system and Python app block have this form.
+
+```yaml
+local:
+  mpi:
+    backend: openmpi
+
+python:
+  local:
+    launcher: direct
+    environment_setup: ""
+```
+
+`launcher` defaults to `direct` when omitted, including older YAML. Direct execution does not use MPI even when the job stores multiple ranks. Set `launcher: mpirun` per app to opt in. The app and job environment setup must leave OpenMPI `mpirun` on `PATH`. MPI ranks remain unpinned. Linux and WSL can use a per-rank GPU wrapper when `mpi.use_gpu_wrapper` is set. ORCA preserves its own launching behavior. See the [local PC workflow](local-pc-workflow.md) for setup and execution.
+
 ## Config and database locations
 
 | Setting | Config | Database |
@@ -22,11 +45,11 @@ Both paths must be absolute. Python reads the environment defaults at import tim
 
 ## Fill the generated placeholders
 
-A fresh config is a scaffold. Three settings need attention.
+A fresh config is a scaffold. Three settings need attention for HPC systems. Local app entries still use the normal executable and environment keys.
 
 ### 1. `<system>.pbx_python_env_setup`
 
-The block makes `pbx` available on the compute node. The generated `submit.sh` places it before the exported `PBX_*` variables and the final `exec pbx run`.
+The `<system>.pbx_python_env_setup` block applies to HPC systems. Generated `local` blocks omit it. The block makes `pbx` available on the HPC compute node. The generated `submit.sh` places it before the exported `PBX_*` variables and the final `exec pbx run`.
 
 The generator writes only a module reset and comments:
 
@@ -69,7 +92,7 @@ vasp:
 
 ### 3. `<app>.<system>.environment_setup`
 
-The `environment_setup` commands run on the compute node before the application. Keep the generated module reset and add app-specific commands below it:
+For HPC app blocks, the `environment_setup` commands run on the compute node before the application. Keep the generated module reset and add app-specific commands below it. Local app blocks keep the same environment key without the HPC module reset. The HPC example follows:
 
 ```yaml
 vasp:
@@ -80,7 +103,7 @@ vasp:
       module load your_vasp_module
 ```
 
-The reset gives worker subprocesses a consistent module environment. App setup runs before the app-specific setup returned by `get_additional_setup()`, so apps that force variables such as `OMP_NUM_THREADS=1` can override values set here.
+For HPC workers, the reset gives subprocesses a consistent module environment. App setup runs before the app-specific setup returned by `get_additional_setup()`, so apps that force variables such as `OMP_NUM_THREADS=1` can override values set here.
 
 ## Find unfilled values
 
@@ -90,7 +113,7 @@ Every generated executable placeholder contains `/path/to/your/`. Anchor the sea
 grep -nE '^[[:space:]]*executable_path: "/path/to/your/' ~/.parslbox/config.yaml
 ```
 
-An unfilled `pbx_python_env_setup` block has no live activation command beyond `module purge` and `module reset`. The direct-submit warning checks for an unfilled block.
+An unfilled HPC `pbx_python_env_setup` block has no live activation command beyond `module purge` and `module reset`. The direct-submit warning checks for an unfilled HPC block. Local blocks do not contain this key.
 
 ## Other keys
 
@@ -102,4 +125,4 @@ An unfilled `pbx_python_env_setup` block has no live activation command beyond `
 | `<app>.<system>.mpi` | App and system | Overrides the system MPI mapping. App values take precedence. |
 | `custom_apps` | Global | Register custom app classes. See [apps.md](apps.md#custom-apps). |
 
-The generated file includes commented MPI and scheduler examples. See [the resource-manager reference](https://github.com/fbhuiyan2/parslbox/blob/develop/parslbox/resource_manager/README.md#overrides) for `disable`, `add`, and their template variables.
+HPC config files include commented MPI and scheduler examples. See [the resource-manager reference](https://github.com/fbhuiyan2/parslbox/blob/develop/parslbox/resource_manager/README.md#overrides) for `disable`, `add`, and their template variables.

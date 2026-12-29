@@ -228,3 +228,60 @@ class TestCommandLinePreview:
         monkeypatch.setattr(path_utils, "PBX_CONFIG_FILE", tmp_path / "theirs.yaml")
         rr.build_command_lines([], "aurora-tile", config_path=tmp_path / "mine.yaml")
         assert seen["path"] == tmp_path / "mine.yaml"
+
+
+def test_local_sizing_checks_individual_jobs_and_reports_metal(monkeypatch):
+    from parslbox.commands.helpers.resource_req import local_requirement_lines
+    from parslbox.utils import local_hardware as hw
+
+    hardware = hw.LocalHardware("macos", 8, (hw.GPUProbe("metal", "available", (
+        hw.GPUDevice("1", "Apple GPU"),)),))
+    monkeypatch.setattr(hw, "detect_local_hardware", lambda: hardware)
+    report = compute_requirements([job(1, 1, 1), job(2, 2, 0), job(3, 1, 2),
+                                   job(4, 1, 0, 0.25), job(5, 1, 1, status="Done")], "local")
+    assert report["fits"] == 2 and report["schedulable"] == 4
+    assert report["total"] is None and report["skipped"] == {"Done": 1}
+    assert [j["job_id"] for j in report["incompatible"]] == [2, 3]
+    assert "budget only" in "\n".join(local_requirement_lines(report))
+
+
+def test_mixed_backends_are_not_added_or_silently_used(monkeypatch):
+    from parslbox.commands.helpers.job_info_validator import ValidationError, validate_resource_parameters
+    from parslbox.system_configs.loader import get_system_config
+    from parslbox.utils import local_hardware as hw
+
+    inventory = hw.LocalHardware("linux", 8, tuple(hw.GPUProbe(name, "available", (
+        hw.GPUDevice(name, name),)) for name in ("cuda", "rocm")))
+    monkeypatch.setattr(hw, "detect_local_hardware", lambda: inventory)
+    profile = get_system_config("local")
+    for request in [0, 1]:
+        with pytest.raises(ValidationError, match="Multiple local GPU backends"):
+            validate_resource_parameters(request, 1, system_config=profile)
+    params, _, _ = validate_resource_parameters(0, 1, node_occupancy=1, system_config=profile)
+    assert params["final_ngpus"] == 0
+    report = compute_requirements([job(1, 1, 1)], "local")
+    assert report["gpus_per_node"] is None and report["fits"] == 0
+    assert len(report["local_hardware"]["gpu_probes"]) == 2
+
+
+def test_cli_local_sizing_does_not_offer_a_batch_node_estimate(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from parslbox.commands.info import app, path_utils
+    from parslbox.database import database
+    from parslbox.utils import local_hardware as hw
+
+    db_path = tmp_path / "local.db"
+    database.initialize_database(db_path)
+    jid = database.add_job(db_path, str(tmp_path), "lammps", 1, 1, 1.0, None)
+    monkeypatch.setattr(path_utils, "DB_FILE", db_path)
+    monkeypatch.setattr(hw, "detect_local_hardware", lambda: hw.LocalHardware("macos", 8, (
+        hw.GPUProbe("metal", "available", (hw.GPUDevice("1", "Metal device"),)),)))
+    invoke = CliRunner().invoke
+    result = invoke(app, [str(jid), "--req", "local"], env={"COLUMNS": "400"})
+    assert result.exit_code == 0, result.output
+    assert "budget only; no device binding" in result.output
+    assert "Fit individually: 1/1" in result.output and "node estimate" not in result.output
+    result = invoke(app, [str(jid), "--cmdline", "local"], env={"COLUMNS": "400"})
+    assert "lmp -sf gpu -pk gpu 1" in result.output
+    assert "idle workstation" in result.output
+    assert "CUDA_VISIBLE_DEVICES" not in result.output

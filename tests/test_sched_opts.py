@@ -864,3 +864,20 @@ class TestMinutesToHms:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("function", ["submit_job", "submit_job_here"])
+@pytest.mark.parametrize("scheduler", ["pbs", "slurm"])
+def test_local_is_rejected_before_scheduler_or_globus(function, scheduler, monkeypatch):
+    from parslbox.commands.helpers import submit_helpers
+    from parslbox.local import project
+
+    def no_touch(*args, **kwargs):
+        pytest.fail("must reject local before resolving a project or submitting")
+
+    monkeypatch.setattr(project, "find_project", no_touch)
+    monkeypatch.setattr(project, "find_remote_project", no_touch)
+    monkeypatch.setattr(submit_helpers, "_submission_jobs", no_touch)
+    monkeypatch.setattr(submit_helpers.subprocess, "run", no_touch)
+    with pytest.raises(ValidationError, match="local profile cannot use qsub or sbatch"):
+        getattr(submit_helpers, function)("local", "job", "debug", "1", 5, scheduler_type=scheduler)

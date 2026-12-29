@@ -12,6 +12,7 @@ import json
 import logging
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -41,6 +42,9 @@ def dispatch_hook_on_compute(
     single_rank_launcher: str,
     env_file: Optional[str],
     gpu_env_vars: Optional[Dict[str, str]] = None,
+    *,
+    local_run=None,
+    local_environment_setup: Optional[str] = None,
     **method_kwargs,
 ) -> Optional[str]:
     """
@@ -104,16 +108,32 @@ def dispatch_hook_on_compute(
     #   4. <launcher> python ... — mpiexec/srun propagates the shell env to compute
     # The single_rank_launcher string is trusted as-is (built by our own code).
     # Interpolated paths/values are shlex-quoted to handle spaces/quotes.
-    parts = []
-    if env_file:
-        parts.append(f"source {shlex.quote(env_file)}")
-    parts.append("unset " + " ".join(_GPU_VISIBILITY_VARS))
-    for k, v in (gpu_env_vars or {}).items():
-        parts.append(f"export {k}={shlex.quote(v)}")
-    parts.append(
-        f"{single_rank_launcher} python -m parslbox.apps._hook_runner "
-        f"{shlex.quote(app_name)} {shlex.quote(method_name)} {shlex.quote(str(args_file))}"
-    )
+    if local_run is not None:
+        from parslbox.commands.helpers.local_launch import shell_exports
+
+        parts = []
+        if local_environment_setup:
+            parts.append(f"{{\n{local_environment_setup}\n}}")
+        if env_file:
+            parts.append(f"source {shlex.quote(env_file)}")
+        if gpu_env_vars:
+            parts.append("{\n" + shell_exports(gpu_env_vars) + "\n}")
+        parts.append(
+            f"exec {shlex.quote(sys.executable)} -m parslbox.apps._hook_runner "
+            f"{shlex.quote(app_name)} {shlex.quote(method_name)} {shlex.quote(str(args_file))} "
+            f"{shlex.quote(str(local_run.config_path))}"
+        )
+    else:
+        parts = []
+        if env_file:
+            parts.append(f"source {shlex.quote(env_file)}")
+        parts.append("unset " + " ".join(_GPU_VISIBILITY_VARS))
+        for k, v in (gpu_env_vars or {}).items():
+            parts.append(f"export {k}={shlex.quote(v)}")
+        parts.append(
+            f"{single_rank_launcher} python -m parslbox.apps._hook_runner "
+            f"{shlex.quote(app_name)} {shlex.quote(method_name)} {shlex.quote(str(args_file))}"
+        )
     inner = " && ".join(parts)
     cmd = ["bash", "-c", inner]
 
@@ -121,13 +141,16 @@ def dispatch_hook_on_compute(
     # the hook uses resolve correctly — same convention as the bash_app,
     # which `cd`s to job_path at the top of its generated script.
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=True,
-            cwd=str(job_path),
-        )
+        if local_run is not None:
+            proc = _run_local_hook(cmd, job_path, local_run)
+        else:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=True,
+                cwd=str(job_path),
+            )
         logger.info(
             f"Job {job_id}: hook {method_name} returned rc={proc.returncode}"
         )
@@ -147,3 +170,26 @@ def dispatch_hook_on_compute(
         # itself; clear it here too in case the runner never got to start.
         return_file.unlink(missing_ok=True)
         args_file.unlink(missing_ok=True)
+
+
+def _run_local_hook(cmd, job_path, local_run):
+    from parslbox.utils.local_processes import stop_process_group
+
+    local_run.checkpoint()
+    with subprocess.Popen(cmd, start_new_session=True, cwd=job_path, text=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            while True:
+                local_run.checkpoint()
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            stop_process_group(proc)
+            raise
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    result.check_returncode()
+    return result

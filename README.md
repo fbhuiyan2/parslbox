@@ -12,7 +12,7 @@
 - **The ParslBox paper is now published in the SC26 proceedings!** [Read the paper](https://www.computer.org/csdl/proceedings-article/sc-w/2026/122100b051/2lkuEJhkUuc).
 - For a quick visual overview, check out the [ParslBox poster from SC26](https://sc26.conference-program.com/presentation/?id=rpost190&sess=sess313).
 
-ParslBox manages multi-application workflows on PBS and SLURM clusters. It registers job directories in SQLite, packs them onto an allocation, tracks dependencies and status, and provides a CLI (`pbx`), a Python API, and an MCP server.
+ParslBox manages multi-application workflows on PBS and SLURM clusters and directly on Linux, Windows Subsystem for Linux (WSL), and macOS workstations. It registers job directories in SQLite, packs HPC jobs onto an allocation, tracks dependencies and status, and provides a CLI (`pbx`), a Python API, and an MCP server.
 
 Built-in apps include LAMMPS, VASP, ORCA, GROMACS, Quantum ESPRESSO, Python, and Julia. Custom apps can be registered in `config.yaml`.
 
@@ -30,10 +30,10 @@ The agent reads [`AGENTS.md`](AGENTS.md), then follows [`skills/pbx-setup/SKILL.
 
 - **Persistent job database:** SQLite stores paths, resources, dependencies, tags, and status across sessions. `PBX_DB_PATH` selects an isolated database.
 - **Job lifecycle:** add, update, filter, remove, and run jobs with explicit parent IDs or the current registration-time `parent_tag` lookup.
-- **Resource-aware execution:** pack sub-node CPU/GPU jobs, allocate exclusive nodes for multi-node MPI jobs, and assign per-rank CPU/GPU resources.
+- **Resource-aware HPC execution:** pack sub-node CPU/GPU jobs, allocate exclusive nodes for multi-node MPI jobs, and assign per-rank CPU/GPU resources.
 - **Scheduler support:** `pbx qsub` for PBS and `pbx sbatch` for SLURM, with `--sched-opts` for additional directives.
 - **Dynamic discovery:** `--dynamic` is the default. Each dispatch pass re-queries for matching `Ready`/`Restart` jobs, so jobs added or re-queued during a run can be picked up. Atomic claims let multiple dynamic runs share one database. `--static` claims the initial runnable set once.
-- **Self-respawn chains:** `--respawn N` enables walltime chain handling. A positive counter marks running jobs `Restart` and submits another link only when the resubmission gate passes. Zero marks running jobs `Failed` and permits no further link. Each app's `restart()` hook runs when a `Restart` job reaches dispatch. See [`docs/pbx-run-details.md`](docs/pbx-run-details.md).
+- **HPC self-respawn chains:** `--respawn N` enables HPC walltime chain handling. A positive counter marks running jobs `Restart` and submits another link only when the resubmission gate passes. Zero marks running jobs `Failed` and permits no further link. Each app's `restart()` hook runs when a `Restart` job reaches dispatch. See [`docs/pbx-run-details.md`](docs/pbx-run-details.md).
 - **Script-driven status:** Python and Julia jobs report `Done` or `Failed` through `PBX_JOB_STATUS_REPORT`; Python scripts can use `report_status()`.
 - **Remote projects:** `pbx remote` authors jobs on one machine and submits them on an HPC machine over Globus Compute. The database stores remote paths from the first row. See [`docs/remote-workflow.md`](docs/remote-workflow.md).
 - **Python and agent interfaces:** the Python API and MCP tools call the same shared helpers as the CLI.
@@ -119,9 +119,13 @@ uv pip install .                      # same extras options as above
 
 ### Setup
 
-Run `pbx config` to create a configuration file. A generated file is a scaffold. Fill in each target system's `pbx_python_env_setup` and each compiled app's `executable_path` before submitting jobs. See [`docs/config-file.md`](docs/config-file.md) and [`skills/pbx-setup/SKILL.md`](skills/pbx-setup/SKILL.md).
+Run `pbx config` to create a configuration file. A generated file is a scaffold. Fill in each HPC target's `pbx_python_env_setup` and each compiled app's `executable_path` before submitting HPC jobs. See [`docs/config-file.md`](docs/config-file.md) and [`skills/pbx-setup/SKILL.md`](skills/pbx-setup/SKILL.md).
+
+For a laptop or workstation, follow the [local PC workflow](docs/local-pc-workflow.md) for isolated setup, CPU and GPU job registration, previews, and direct execution.
 
 ## Quick Start
+
+The examples below use HPC profiles.
 
 Add jobs:
 
@@ -175,9 +179,9 @@ Built-in identifiers are `lammps-kk`, `lammps`, `gromacs`, `qe`, `vasp`, `orca`,
 
 See [`docs/apps.md`](docs/apps.md) for input requirements, success checks, app-specific limits, status reporting, and custom-app templates.
 
-## Supported HPC Systems
+## Supported systems
 
-ParslBox ships 26 system configs. Frequently used examples include:
+ParslBox ships 26 HPC system configs plus the `local` profile. Frequently used HPC examples include:
 
 | System | Scheduler | GPUs/Node | GPU Type | Cores/Node | MPI Backend |
 |---|---|---:|---|---:|---|
@@ -189,7 +193,9 @@ ParslBox ships 26 system configs. Frequently used examples include:
 | **kestrel-gpu** | SLURM | 4 | NVIDIA H100 | 128 | srun |
 | **kestrel-cpu** | SLURM | 0 | CPU-only | 104 | srun |
 
-See [`docs/hpc-systems.md`](docs/hpc-systems.md) for the full list, untested-config caveats, and the steps for adding a system. Launcher variants such as `perlmutter-gpu-srun` and `aurora-tile` use different Parsl manager placement. Their config classes, not a universal scaling guarantee, define that behavior.
+The `local` profile runs one-node jobs directly on Linux, WSL, and macOS. See [`docs/hpc-systems.md`](docs/hpc-systems.md#local-profile) for capacity, backend, launcher, and device-visibility limits.
+
+See [`docs/hpc-systems.md`](docs/hpc-systems.md) for the full HPC list, untested-config caveats, and the steps for adding a system. Launcher variants such as `perlmutter-gpu-srun` and `aurora-tile` use different Parsl manager placement. Their config classes, not a universal scaling guarantee, define that behavior.
 
 ## Programmatic API (Python)
 
@@ -210,8 +216,9 @@ Common methods include:
 - `command_lines(system, job_ids=None)`
 - `qsub(...)`, `sbatch(...)`, `qdel(...)`, and `scancel(...)`
 - `local_init(...)`, `local_status(...)`, `local_push(...)`, and `local_pull(...)`
+- `run(config="local", ...)`
 
-`run(...)` is reserved and raises `NotImplementedError`. Use the `pbx run` CLI for in-allocation execution.
+`run()` supports only `config="local"` and blocks while jobs execute on the current host. HPC execution still uses `pbx run` inside an allocation.
 
 The full method reference is in [`docs/api-details.md`](docs/api-details.md). The standalone agent index is [`skills/parslbox-api/SKILL.md`](skills/parslbox-api/SKILL.md).
 
@@ -256,7 +263,7 @@ Submission routing depends on the selected database:
 - A valid HPC `.pbxremote.yaml` or no marker submits directly and therefore needs scheduler access on that machine.
 - An invalid destination marker refuses submission. A valid HPC marker takes precedence over a stray authoring marker and emits a warning.
 - The CLI command is `pbx remote` only. `--no-local` and the Python/MCP `no_local` argument were removed. The Python/MCP `local_*` method and tool names are unchanged.
-- The migration does not add a scheduler-free workstation profile. Direct submission still requires a supported scheduler and access to it.
+- The `local` profile is separate from `pbx remote` authoring projects. It uses an ordinary workstation database without project markers. Remote workflows still require an HPC scheduler for execution.
 
 See [`docs/remote-workflow.md`](docs/remote-workflow.md) for setup, directory transfers, sync conflicts, and failure recovery.
 
@@ -312,7 +319,7 @@ See [`parslbox/resource_manager/README.md`](parslbox/resource_manager/README.md)
 
 The main statuses are `Ready`, `Submitted`, `Running`, `Done`, `Failed`, `Killed`, `Restart`, `Resubmitted`, and `Warning`.
 
-`Submitted` and `Resubmitted` are claimed states. An orchestrator atomically claims `Ready -> Submitted` or `Restart -> Resubmitted` and stamps its batch ID. Claimed jobs that never start return to `Ready` or `Restart` during shutdown. Without respawn, a job observed as `Running` becomes `Killed` at ordinary walltime expiry or external cancellation. With a positive respawn counter, walltime marks running jobs `Restart`; with zero, it marks them `Failed`. External cancellation attempts `Killed` and does not continue the signaled orchestrator's chain.
+For HPC runs, `Submitted` and `Resubmitted` are claimed states. An orchestrator atomically claims `Ready -> Submitted` or `Restart -> Resubmitted` and stamps its batch ID. Claimed jobs that never start return to `Ready` or `Restart` during shutdown. Without respawn, a job observed as `Running` becomes `Killed` at ordinary walltime expiry or external cancellation. With a positive respawn counter, walltime marks running jobs `Restart`; with zero, it marks them `Failed`. External cancellation attempts `Killed` and does not continue the signaled orchestrator's chain.
 
 `Restart` invokes the app's `restart()` hook at dispatch, whether the status came from `pbx update` or a respawn chain. Apps without a restart implementation mark the job `Failed`.
 
