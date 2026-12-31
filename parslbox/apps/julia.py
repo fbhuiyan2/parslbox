@@ -58,6 +58,10 @@ class JuliaApp(AppBase):
         """
         mpi_prefix = kwargs.get('mpi_prefix', '')
 
+        if mpi_prefix and 'PBX_SLURM_CPUS_PER_RANK' in kwargs.get('mpi_commands', {}):
+            from shlex import quote
+
+            return f'export PBX_MPI_PREFIX={quote(mpi_prefix)}'
         if mpi_prefix:
             return f"export PBX_MPI_PREFIX='{mpi_prefix}'"
 

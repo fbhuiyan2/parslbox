@@ -59,6 +59,8 @@ class LammpsKokkosApp(AppBase):
                          else get_system_config(config_name).GPUS_PER_NODE)
         if 'PBX_LOCAL_GPU_CAPACITY' in commands:
             lammps_gpu_count = commands.get('PBX_LOCAL_GPUS_PER_RANK', total_gpus)
+        elif 'PBX_SLURM_GPUS_PER_RANK' in commands:
+            lammps_gpu_count = commands['PBX_SLURM_GPUS_PER_RANK']
         elif total_gpus > 0 and ('map_gpu' in mpi_prefix or ('.sh' in mpi_prefix and 'wrapper' in mpi_prefix)):
             lammps_gpu_count = 1
         elif total_gpus > 0 and 'mask_gpu' in mpi_prefix:

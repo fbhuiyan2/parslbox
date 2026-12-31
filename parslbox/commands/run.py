@@ -116,6 +116,7 @@ def run(
             ),
         )
     ] = None,
+    slurm_step_settings: Annotated[Optional[str], typer.Option(hidden=True)] = None,
 ):
     """
     Run Parsl workflows by discovering and executing application plugins.
@@ -123,6 +124,8 @@ def run(
     options = dict(apps=apps, tags=tags, retries=retries, flush_interval=flush_interval,
                    loglevel=loglevel, dynamic=dynamic)
     if config_name == LOCAL_PROFILE:
+        if slurm_step_settings is not None:
+            raise typer.BadParameter("Managed steps require Slurm.")
         try:
             local_run = WorkstationRun(path_utils.DB_FILE, path_utils.PBX_CONFIG_FILE,
                                        run_dir, walltime_seconds, respawn)
@@ -136,12 +139,12 @@ def run(
     if walltime_seconds is None:
         raise typer.BadParameter("Required for HPC runs.", param_hint="--walltime-seconds")
     _run_engine(config_name=config_name, run_dir=run_dir, walltime_seconds=walltime_seconds,
-                respawn=respawn, **options)
+                respawn=respawn, slurm_step_settings=slurm_step_settings, **options)
 
 
 def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
                 retries=0, flush_interval=150, loglevel="info", dynamic=True,
-                respawn=None, local_run=None):
+                respawn=None, local_run=None, slurm_step_settings=None):
     # Initialization
     # Use default run directory if not provided
     if run_dir is None:
@@ -240,6 +243,25 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
     # Track Parsl loading state for signal handler (must be defined before use)
     parsl_loaded_flag = {'loaded': False}
 
+    managed = None
+    if slurm_step_settings is not None:
+        from parslbox.resource_manager.slurm_steps import StepSettings, read_grant
+
+        try:
+            managed = StepSettings.deserialize(slurm_step_settings)
+            system_config = get_system_config(config_name)
+            if system_config.SCHEDULER != 'SLURM' or config_name == 'perlmutter-gpu-srun':
+                raise ValueError('Managed Slurm requires a batch-local Parsl manager')
+            grant = read_grant(managed)
+            logger.info('Managed Slurm allocation: %s', grant)
+            from dataclasses import asdict
+            import json
+
+            (run_dir / 'slurm_grant.json').write_text(json.dumps(asdict(grant), indent=2) + '\n')
+        except (ValueError, OSError) as exc:
+            logger.error('%s', exc)
+            raise typer.Exit(1) from exc
+
     # Load Parsl configuration with dynamic worker count based on number of jobs
     try:
         if local_run:
@@ -249,6 +271,22 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
             local_run.provider = parsl_config.executors[0].provider
             local_run.checkpoint()
             local_run.dfk = parsl.load(parsl_config)
+        elif managed:
+            from parsl.config import Config
+            from parsl.executors import HighThroughputExecutor
+            from parsl.launchers import SimpleLauncher
+            from parsl.providers import LocalProvider
+
+            scheduler = 'SLURM'
+            # Workers launch steps, not application ranks. Do not size them from
+            # hardware GPUs or pin them to the CPUs application steps will use.
+            worker_cap = min(njobs, managed.worker_limit, sum(h.cpus for h in grant.hosts))
+            parsl_config = Config(executors=[HighThroughputExecutor(
+                label='htex_slurm_managed', max_workers_per_node=worker_cap,
+                cores_per_worker=0.01, prefetch_capacity=0,
+                provider=LocalProvider(init_blocks=1, max_blocks=1, launcher=SimpleLauncher()),
+            )], run_dir=str(run_dir), retries=retries)
+            parsl.load(parsl_config)
         else:
             parsl_config, scheduler = load_config(
                 name=config_name,
@@ -270,9 +308,14 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
     job_tracker = JobTracker(filtered_jobs, db_path)
 
     # Initialize Resource Manager with JobTracker
-    if not local_run:
-        system_config = get_system_config(config_name)
-    resource_manager = system_config.create_resource_manager(job_tracker)
+    if managed:
+        from parslbox.resource_manager.slurm_admission import SlurmAdmission
+
+        resource_manager = SlurmAdmission(grant, managed, system_config, job_tracker)
+    else:
+        if not local_run:
+            system_config = get_system_config(config_name)
+        resource_manager = system_config.create_resource_manager(job_tracker)
     logger.info(f"Initialized resource manager for {config_name}")
 
     # Initialize Status Buffer for batching database updates
@@ -347,6 +390,8 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
                 system_config_class=system_config,
                 yaml_config=full_yaml_config
             )
+            if managed and (mpi_config.backend.value != 'srun' or app_name == 'orca'):
+                raise ValueError('Managed Slurm cannot mix native srun with mpirun/mpiexec')
             mpi_configs[app_name] = mpi_config
             logger.info(f"App '{app_name}' MPI config: backend={mpi_config.backend.value}, "
                        f"gpu_wrapper={mpi_config.use_gpu_wrapper}, cpu_bind={mpi_config.cpu_bind_method}")
@@ -367,6 +412,9 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
 
         except Exception as e:
             logger.error(f"Failed to load app '{app_name}': {e}")
+            if managed:
+                parsl.dfk().cleanup()
+                raise typer.Exit(1) from e
             # Mark all jobs of this app type as failed
             failed_job_ids = [job['job_id'] for job in filtered_jobs if job['app'] == app_name]
             database.update_jobs(db_path, job_ids=failed_job_ids, status="Failed")
@@ -392,6 +440,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         shutdown_at=shutdown_at,
         full_yaml_config=full_yaml_config,
         local_run=local_run,
+        slurm_steps=managed,
     )
     if local_run:
         for app_name in unique_app_names:
@@ -525,6 +574,8 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         # Static-orphan reverting happens on the terminal path inside the helper.
         outcome = check_run_complete(sched_ctx, dynamic)
         if outcome == 'continue':
+            if managed and resource_manager.retiring and not fut_to_item:
+                time.sleep(1)
             continue
         if outcome == 'break':
             logger.info("No active futures and no runnable work remaining — run complete.")
@@ -539,7 +590,10 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         # poll_interval cadence.
         if local_run:
             local_run.checkpoint()
-        drain_completions(sched_ctx, min(poll_interval, 0.25) if local_run else poll_interval)
+        # Step retirement can free capacity independently of a running future.
+        # Do not wait for another application to finish before polling Slurm.
+        wait = 0.25 if local_run else 1 if managed and resource_manager.retiring else poll_interval
+        drain_completions(sched_ctx, wait)
 
     logger.info("All runnable jobs processed.")
 
@@ -549,24 +603,27 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         logger.info(f"Final flush: Updated status for {final_updated_count} jobs before cleanup")
 
     # Log final node health summary
-    try:
-        health_summary = resource_manager.get_node_health_summary()
-        system_health = health_summary['system_health']
+    if managed:
+        logger.info('Node health is managed by Slurm.')
+    else:
+        try:
+            health_summary = resource_manager.get_node_health_summary()
+            system_health = health_summary['system_health']
 
-        logger.info(f"Final System Health Summary:")
-        logger.info(f"  Total nodes tracked: {system_health['total_tracked_nodes']}")
-        logger.info(f"  Healthy nodes: {system_health['healthy_nodes']}")
-        logger.info(f"  Suspected nodes: {system_health['suspected_nodes']}")
-        logger.info(f"  Quarantined nodes: {system_health['quarantined_nodes']}")
+            logger.info(f"Final System Health Summary:")
+            logger.info(f"  Total nodes tracked: {system_health['total_tracked_nodes']}")
+            logger.info(f"  Healthy nodes: {system_health['healthy_nodes']}")
+            logger.info(f"  Suspected nodes: {system_health['suspected_nodes']}")
+            logger.info(f"  Quarantined nodes: {system_health['quarantined_nodes']}")
 
-        if health_summary['quarantined_nodes']:
-            logger.warning(f"Quarantined nodes at end of run:")
-            for quarantined in health_summary['quarantined_nodes']:
-                logger.warning(f"  - {quarantined['node_id']} ({quarantined['hostname']}): "
-                              f"{quarantined['consecutive_failures']} failures, "
-                              f"last error: {quarantined['last_failure_error']}")
-    except Exception as e:
-        logger.error(f"Failed to generate final health summary: {e}")
+            if health_summary['quarantined_nodes']:
+                logger.warning(f"Quarantined nodes at end of run:")
+                for quarantined in health_summary['quarantined_nodes']:
+                    logger.warning(f"  - {quarantined['node_id']} ({quarantined['hostname']}): "
+                                  f"{quarantined['consecutive_failures']} failures, "
+                                  f"last error: {quarantined['last_failure_error']}")
+        except Exception as e:
+            logger.error(f"Failed to generate final health summary: {e}")
 
     # Cleanup
     if local_run:

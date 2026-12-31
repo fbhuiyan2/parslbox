@@ -111,6 +111,8 @@ def gpus_visible_per_rank(mpi_prefix: str, total_gpus: int, gpus_per_node: int,
     per-rank wrapper script, the per-rank share for `mask_gpu`, and every GPU
     on the node when nothing isolates them.
     """
+    if "PBX_SLURM_GPUS_PER_RANK" in mpi_commands:
+        return mpi_commands["PBX_SLURM_GPUS_PER_RANK"]
     if total_gpus > 0 and ("map_gpu" in mpi_prefix
                            or (".sh" in mpi_prefix and "wrapper" in mpi_prefix)):
         return 1

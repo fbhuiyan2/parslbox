@@ -258,6 +258,8 @@ class AppBase(ABC):
             env_exports_frm_rsrc_mgr = shell_exports(env_vars)
             job_path = shlex.quote(job_path) + ' || exit 1'
         else:
+            if 'PBX_SLURM_CPUS_PER_RANK' in mpi_commands:
+                job_path = shlex.quote(job_path) + ' || exit 1'
             env_exports_frm_rsrc_mgr = self._format_env_vars(env_vars)
 
         command = self._render_command(config_name, app_config, mpi_commands, in_file, total_gpus, mpi_opts_str)

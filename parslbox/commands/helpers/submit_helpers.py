@@ -479,6 +479,27 @@ def submit_job_here(
     pbx_python_env_setup = system_config.get('pbx_python_env_setup', '')
     env_setup_summary = summarize_python_env_setup(pbx_python_env_setup, config_name)
 
+    managed_slurm = None
+    if scheduler_type == 'slurm' and 'slurm_steps' in system_config:
+        from parslbox.resource_manager.mpi_config import load_mpi_config
+        from parslbox.resource_manager.slurm_steps import StepSettings
+        from parslbox.system_configs.loader import get_system_config
+
+        try:
+            managed_slurm = StepSettings.from_config(system_config)
+            if managed_slurm:
+                system = get_system_config(config_name)
+                if system.SCHEDULER != 'SLURM' or config_name == 'perlmutter-gpu-srun':
+                    raise ValueError('Managed Slurm requires a batch-local Parsl manager')
+                for app_name in matched_apps:
+                    if app_name == 'orca':
+                        raise ValueError('ORCA manages its own MPI; use the legacy path')
+                    mpi = load_mpi_config(config_name, app_name, system, config)
+                    if mpi.backend.value != 'srun':
+                        raise ValueError(f'Managed Slurm requires srun; {app_name} uses {mpi.backend.value}')
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
     # Determine run directory
     if run_dir is None:
         run_dir = get_default_run_dir()
@@ -514,6 +535,10 @@ def submit_job_here(
     # 30s before the batch job's walltime expires.
     run_options.append(f"--walltime-seconds {int(walltime * 60)}")
 
+    if managed_slurm:
+        import shlex
+
+        run_options.append("--slurm-step-settings " + shlex.quote(managed_slurm.serialize()))
     run_options_str = " ".join(run_options)
 
     # Pin the resolved db/config into the script so `pbx run` inside the

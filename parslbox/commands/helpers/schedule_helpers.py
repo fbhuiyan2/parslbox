@@ -64,6 +64,7 @@ class SchedulerContext:
     full_yaml_config: dict = field(default_factory=dict)
     local_run: object = None
     local_launch: object = None
+    slurm_steps: object = None
 
     def remaining_walltime(self) -> float:
         return float("inf") if self.shutdown_at is None else self.shutdown_at - time.time()
@@ -119,6 +120,8 @@ def _ensure_app_loaded(app_name: str, ctx: SchedulerContext) -> bool:
             system_config_class=ctx.system_config,
             yaml_config=ctx.full_yaml_config,
         )
+        if ctx.slurm_steps and (ctx.mpi_configs[app_name].backend.value != 'srun' or app_name == 'orca'):
+            raise ValueError('Managed Slurm cannot mix native srun with mpirun/mpiexec')
         logger.info(f"Loaded app context for dynamically discovered app '{app_name}'")
         return True
     except Exception as e:
@@ -166,6 +169,22 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
                 mpi_commands['PBX_SINGLE_RANK_LAUNCHER'] = ''
                 hook_gpu_env_vars = mpi_commands['PBX_LOCAL_GPU_ENV']
                 hook_options = {'local_run': ctx.local_run, 'local_environment_setup': app_config.get('environment_setup')}
+        elif ctx.slurm_steps:
+            mpi = ctx.mpi_configs[app_name]
+            prefix = assignment.command(ctx.slurm_steps, mpi, job.get('mpi_opts'))
+            mpi_commands = {
+                'PBX_MPI_PREFIX': prefix, 'PBX_SRUN_PREFIX': prefix,
+                'PBX_MPI_BACKEND': 'srun', 'PBX_MPI_ENV_SETUP': mpi.env_setup or '',
+                'PBX_HOSTNAMES': ','.join(assignment.hosts),
+                'PBX_CORES_PER_NODE': str(assignment.shape.cpus),
+                'PBX_RANKS_PER_NODE': str(assignment.shape.ranks),
+                'PBX_SLURM_GPUS_PER_RANK': assignment.shape.gpus_per_rank,
+                'PBX_SLURM_CPUS_PER_RANK': assignment.shape.cpus_per_rank,
+            }
+            if app_instance.RUN_HOOKS_ON_COMPUTE:
+                mpi_commands['PBX_SINGLE_RANK_LAUNCHER'] = assignment.command(
+                    ctx.slurm_steps, mpi, hook=True)
+            logger.info('Job %s: managed Slurm application prefix: %s', job_id, prefix)
         else:
             mpi_config = ctx.mpi_configs[app_name]
             mpi_commands = build_mpi_command(
@@ -260,7 +279,7 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
             app_config=app_config,
             config_name=ctx.config_name,
             in_file=job['in_file'],
-            mpi_opts=job['mpi_opts'],
+            mpi_opts='' if ctx.slurm_steps else job['mpi_opts'],
             env_file=job.get('env_file'),
             stdout=(str(stdout_path), file_mode),
             stderr=(str(stderr_path), file_mode),
@@ -303,7 +322,11 @@ def _try_dispatch(job: dict, ctx: SchedulerContext, is_restart: bool) -> str:
     ctx.checkpoint()
     job_id = job['job_id']
     try:
-        ctx.resource_manager.assign_resources(job)
+        if ctx.slurm_steps:
+            config = ctx.app_configs[job['app']]
+            ctx.resource_manager.assign_resources(job, config.get('slurm_step_memory_mib'))
+        else:
+            ctx.resource_manager.assign_resources(job)
     except InsufficientResources as e:
         logger.debug(f"Job {job_id}: does not fit current free resources: {e}")
         return 'nofit'
@@ -338,7 +361,8 @@ def dispatch_dynamic(
             break
 
         candidates = database.get_runnable_jobs(
-            ctx.db_path, apps=apps, tags=tags, max_nodes=budget
+            ctx.db_path, apps=apps, tags=tags,
+            max_nodes=len(ctx.resource_manager.grant.hosts) if ctx.slurm_steps else budget
         )
         # Skip jobs this run is already running, deps not satisfied, or gated
         # by the app's walltime floor.
@@ -353,6 +377,9 @@ def dispatch_dynamic(
             if not ctx.job_tracker.parents_satisfied(job):
                 continue
             if should_gate_dispatch(ctx.app_instances[job['app']], job, remaining):
+                continue
+            if ctx.slurm_steps and not ctx.resource_manager.consider(
+                    job, ctx.app_configs[job['app']].get('slurm_step_memory_mib')):
                 continue
             eligible.append(job)
 
@@ -402,6 +429,8 @@ def dispatch_static(ctx: SchedulerContext) -> int:
     """
     rm = ctx.resource_manager
     remaining = ctx.remaining_walltime()
+    if ctx.slurm_steps:
+        rm.reconcile()
 
     ready_jobs = rm.get_dependency_ready_jobs_from_backlog()
     if not ready_jobs:
@@ -410,12 +439,18 @@ def dispatch_static(ctx: SchedulerContext) -> int:
     eligible = [
         j for j in ready_jobs
         if not should_gate_dispatch(ctx.app_instances[j['app']], j, remaining)
+        and (not ctx.slurm_steps or rm.consider(j, ctx.app_configs[j['app']].get('slurm_step_memory_mib')))
     ]
     if not eligible:
         return 0
 
     budget = rm.free_node_capacity()
-    pick = coarse_pick(eligible, budget) if budget > 0 else []
+    if ctx.slurm_steps:
+        # One free node can hold several exact steps. The ledger is the fit
+        # authority; a node-count coarse pick would serialize same-node work.
+        pick = eligible if budget else []
+    else:
+        pick = coarse_pick(eligible, budget) if budget > 0 else []
 
     dispatched = 0
     for job in pick:
@@ -598,6 +633,10 @@ def check_run_complete(ctx: SchedulerContext, dynamic: bool) -> Optional[str]:
     """
     if ctx.fut_to_item:
         return None
+
+    if ctx.slurm_steps and ctx.resource_manager.retiring:
+        ctx.resource_manager.reconcile()
+        return 'continue'
 
     if ctx.status_buffer.flush_all() > 0:
         return 'continue'

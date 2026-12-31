@@ -344,6 +344,10 @@ def build_command_lines(jobs: List[dict], system_name: str,
     effective_cores = sys_config.CORES_PER_NODE - len(excluded)
 
     full_config = load_full_config(config_path)
+    from parslbox.resource_manager.slurm_steps import StepPlan, StepSettings, StepShape
+
+    managed = (StepSettings.from_config(full_config.get(system_name, {}))
+               if sys_config.SCHEDULER == 'SLURM' else None)
     mpi_configs: Dict[str, Any] = {}
     rows = []
 
@@ -380,11 +384,22 @@ def build_command_lines(jobs: List[dict], system_name: str,
             else:
                 res_str = f"{job_spec.num_nodes}N/CPU"
 
-            assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
-            builder = MPICommandBuilder(mpi_cfg, sys_config)
             try:
-                command, error = builder.build_command(assignment, job_spec,
-                                                       job_path=tmp_dir), None
+                if managed:
+                    if app_name == 'orca':
+                        raise ValueError('ORCA manages its own MPI; use the legacy path')
+                    if system_name == 'perlmutter-gpu-srun':
+                        raise ValueError('Managed Slurm requires a batch-local Parsl manager')
+                    shape = StepShape.from_job(job_spec, sys_config)
+                    app = full_config.get(app_name, {}).get(system_name, {})
+                    mem = app.get('slurm_step_memory_mib', managed.step_memory_mib)
+                    plan = StepPlan(shape, tuple(f'host-{i}' for i in range(shape.nodes)), mem, 'pbx-preview')
+                    command = plan.command(managed, mpi_cfg, job.get('mpi_opts'))
+                else:
+                    assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
+                    builder = MPICommandBuilder(mpi_cfg, sys_config)
+                    command = builder.build_command(assignment, job_spec, job_path=tmp_dir)
+                error = None
             except Exception as e:
                 command, error = None, str(e)
 
