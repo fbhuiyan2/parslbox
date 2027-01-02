@@ -219,6 +219,14 @@ Submission behavior:
 - The selected database determines the submission route. A valid authoring marker pushes, submits through Globus Compute, and pulls. A valid HPC destination marker or no marker submits directly and needs scheduler access. An invalid destination marker refuses submission. A valid destination marker takes precedence over a stray authoring marker and reports a warning. See [submission routing](remote-workflow.md#submitting-from-an-hpc-login-node).
 - `--push-dirs` sends matching authoring-project directories through Globus Transfer before remote submission. It uses `checksum` sync behavior; use `pbx remote push --with-dirs --sync-level ...` first when another sync level is needed.
 
+### Slurm memory directives
+
+For routine Slurm submissions, add `#SBATCH --mem=64G` to the selected system's existing YAML `sched_opts` block using `sched_opts: |`. Retain the other system keys and directives. For one submission, append `--sched-opts '#SBATCH --mem=64G'`, or substitute another eligible value. See [config-file.md](config-file.md#slurm-batch-memory-and-native-srun-steps) for the conventional YAML example.
+
+Custom Slurm templates and profile defaults from `get_default_sched_opts()` can also supply directives. Generated configs may include profile defaults, and empty or absent YAML `sched_opts` uses the selected profile fallback. For the same directive, precedence is `CLI/API > selected system YAML sched_opts or profile fallback > template`. If the final batch script has no memory directive, Slurm chooses site or partition defaults. PBX has no built-in universal 32 or 64 GiB default. The getting-started guides request 32 GiB explicitly as an example.
+
+Batch `--mem` is per node, not an app-step limit. For native `srun`, runtime reads actual per-host grants rather than guessing from `DRAM_PER_NODE`. Slurm must report enough memory for admission, and an explicit `--mem` is unnecessary when the site default is usable and reported. Native app-step memory uses the larger of the step's CPU and GPU fractions of the usable grant by default. `<app>.<system>.slurm_step_memory_mib` optionally overrides that per-node request.
+
 Submission requires a top-level `<config_name>` system block; a missing block raises `ValidationError` before scheduler submission. After successful direct submission, pbx prints each matched app's resolved executable and environment state and warns when `pbx_python_env_setup` has no activation command. A missing app block or app-specific `<config_name>` entry does not refuse submission; the summary reports `no_app_block` or `no_system_entry` and can leave the executable empty. Globus authoring submission instead advises checking app executables and environment blocks in the HPC `config.yaml`. A `pbx qdel` or `pbx scancel` command is included for cancellation.
 
 ```bash

@@ -115,6 +115,22 @@ grep -nE '^[[:space:]]*executable_path: "/path/to/your/' ~/.parslbox/config.yaml
 
 An unfilled HPC `pbx_python_env_setup` block has no live activation command beyond `module purge` and `module reset`. The direct-submit warning checks for an unfilled HPC block. Local blocks do not contain this key.
 
+## Slurm batch memory and native `srun` steps
+
+For routine Slurm submissions, add batch memory to the selected system's existing YAML block. Add `sched_opts` without replacing the system's other keys or directives:
+
+```yaml
+kestrel-gpu:
+  sched_opts: |
+    #SBATCH --mem=64G
+```
+
+The example requests 64 GiB per node. It is not a built-in PBX default. For a per-submission override, append `--sched-opts '#SBATCH --mem=64G'` to `pbx sbatch`, or use a different value appropriate for the allocation. The 32 GiB requests in the getting-started guides are explicit example requests, not universal defaults.
+
+A custom Slurm template and code-shipped profile defaults from `get_default_sched_opts()` can also supply directives. Generated configs may include those defaults. PBX uses the profile fallback when YAML `sched_opts` is empty or absent. For the same directive, precedence is `CLI/API > selected system YAML sched_opts or profile fallback > template`. If the final batch script has no memory directive, Slurm chooses the site or partition default. PBX has no built-in universal 32 or 64 GiB default.
+
+For native `srun` only, runtime reads the actual per-host CPU, GPU, and memory grant. It does not guess memory from `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Batch `--mem` is per node, not an application-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. Set `<app>.<system>.slurm_step_memory_mib` to override that request in MiB per node.
+
 ## Other keys
 
 | Key | Scope | Purpose |
@@ -123,6 +139,9 @@ An unfilled HPC `pbx_python_env_setup` block has no live activation command beyo
 | `<system>.sched_opts` | System | Additional scheduler directives. `--sched-opts` overrides them per run. |
 | `<system>.mpi` | System | MPI defaults, including `backend`, `cpu_bind_method`, `use_gpu_wrapper`, `disable`, `add`, and `env_setup`. |
 | `<app>.<system>.mpi` | App and system | Overrides the system MPI mapping. App values take precedence. |
+| `<app>.<system>.slurm_step_memory_mib` | App and system | Optional positive integer setting the native `srun` step memory request in MiB per node. |
 | `custom_apps` | Global | Register custom app classes. See [apps.md](apps.md#custom-apps). |
 
-HPC config files include commented MPI and scheduler examples. See [the resource-manager reference](https://github.com/fbhuiyan2/parslbox/blob/develop/parslbox/resource_manager/README.md#overrides) for `disable`, `add`, and their template variables.
+When upgrading the Slurm branch, keep the resolved `mpi.backend: srun`. Remove the obsolete development-only `<system>.slurm_steps` stanza, which is ignored. Regenerate batch scripts containing the old `--slurm-step-settings` flag. For native `srun`, remove effective `use_gpu_wrapper: true` settings, nonempty `disable` lists, and custom MPI `add` flags except for a single optional `--mpi=<site plugin>`. `cpu_bind_method` and `use_hostlist` do not control native steps, which use Slurm thread binding and ParslBox-selected hostnames. Batch `sched_opts` remain independent. See [profile and key migration](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/hpc-systems.md) for moving retired `perlmutter-gpu-srun` keys to `perlmutter-gpu` and using `-simple` profiles to preserve batch-local workers.
+
+HPC config files include commented MPI and scheduler examples. For OpenMPI and MPICH, see [the resource-manager reference](https://github.com/fbhuiyan2/parslbox/blob/develop/parslbox/resource_manager/README.md#overrides) for `disable`, `add`, and their template variables.

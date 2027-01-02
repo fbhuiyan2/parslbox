@@ -268,7 +268,14 @@ class ConfigGenerator:
                 output += "      # module load ...\n"
                 output += "    # Optional: Override system MPI settings for this app\n"
                 output += "    # mpi:\n"
-                output += "    #   cpu_bind_method: rankfile\n"
+                try:
+                    backend = get_system_config(sys_name).MPI_BACKEND
+                except ValueError:
+                    backend = None
+                if backend == "srun":
+                    output += '    #   add: ["--mpi=pmi2"]     # Optional site MPI plugin\n'
+                else:
+                    output += "    #   cpu_bind_method: rankfile\n"
                 output += "\n"
 
         return output

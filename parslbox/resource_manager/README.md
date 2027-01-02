@@ -55,7 +55,9 @@ For non-srun single-node GPU assignments, `ResourceAssignment.get_env_vars()` ex
 
 Every Slurm profile uses this application path when its resolved MPI backend is `srun`. The resolved `mpi.backend: srun` always selects the same native exact application engine, with no YAML selector or mode stanza. Supported native application options keep their existing meaning.
 
-The path reads actual per-host CPU, GPU, and RAM batch grants. Application and hook steps use `--exact` without `--overlap`. Hooks remain separate one-CPU, no-GPU steps. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding. ParslBox does not assign Linux GPU device IDs for these steps.
+The path reads actual per-host CPU, GPU, and RAM batch grants, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. If the final batch script has no memory directive, Slurm chooses site or partition defaults. An explicit batch `--mem` is unnecessary when that default is usable and reported. Application and hook steps use `--exact` without `--overlap`. Hooks remain separate one-CPU, no-GPU steps. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding. ParslBox does not assign Linux GPU device IDs for these steps.
+
+Batch `--mem` is per node, not an app-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. `<app>.<system>.slurm_step_memory_mib` optionally overrides that request in MiB per node. PBX has no built-in universal 32 or 64 GiB batch-memory default. The getting-started guides request 32 GiB explicitly as an example.
 
 Native `srun` app requests require uniform GPU/rank ratios, so either the GPU count or the rank count must divide the other. CPU oversubscription is not permitted.
 
@@ -68,6 +70,12 @@ For distributed workers, the outer worker `srun` step is GPU-free and uses `--ov
 ORCA launches its own MPI and must be separate from native `srun` apps. It can share a batch with non-native apps. Mixed launcher batches involving native `srun` should be separated. OpenMPI, MPICH, PBS, and workstation behavior is unchanged.
 
 Two earlier two-node mixed smoke tests passed on Perlmutter GPU with distributed workers (formerly `perlmutter-gpu-srun`) and batch-local workers (formerly `perlmutter-gpu`). The passes correspond to the layouts now selected by `perlmutter-gpu` and `perlmutter-gpu-simple`, respectively. The new CPU profiles have not been live-tested, and the Perlmutter passes do not establish universal resource enforcement or scaling behavior.
+
+### Memory accounting limitation
+
+The 1024 MiB (1 GiB) `_RUNNER_MEMORY_MIB` value is PBX admission headroom on the batch host only, not a Slurm request or per-manager allocation. Memory used by remote managers and workers has no separate PBX allowance and can contribute to a node out-of-memory (OOM) event if actual combined usage approaches the enforced job limit. No OOM failure was observed in the reported tests.
+
+For OOM troubleshooting, check Slurm accounting and job logs for OOM evidence. Raise the batch per-node `--mem` request if eligible allocatable RAM remains. If the allocation is already at its limit, choose a higher-memory node or profile, or a partition with more memory. If an app sets `slurm_step_memory_mib` and OOM occurs at the step limit, review that cap too.
 
 ## Overrides
 

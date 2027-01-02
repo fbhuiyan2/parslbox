@@ -274,6 +274,13 @@ class TestConfigGenerator:
         assert 'executable_path: "/path/to/your/lammps-kk/executable/on/polaris"' in apps
         assert "environment_setup:" in apps
 
+    def test_generate_apps_uses_backend_specific_mpi_examples(self):
+        generator = ConfigGenerator(["kestrel-cpu", "polaris"], ["python"])
+        native, mpich = generator._generate_apps().split("\npython:\n", 1)[1].split("\n  polaris:\n", 1)
+        assert '--mpi=pmi2' in native
+        assert 'cpu_bind_method: rankfile' not in native
+        assert 'cpu_bind_method: rankfile' in mpich
+
     def test_generate_apps_multiple_systems(self):
         """Test app configuration for multiple systems."""
         generator = ConfigGenerator(["polaris", "sophia"], ["lammps-kk"])

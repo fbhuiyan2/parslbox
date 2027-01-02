@@ -32,7 +32,7 @@ def make_query(details):
 
 def test_reads_per_host_grants_and_keeps_counts_not_ids():
     grant = read_grant(ENV, make_query(DETAILS))
-    assert grant == SlurmGrant('381', (HostGrant('n1', 64, 2, 16384, 2048),
+    assert grant == SlurmGrant('381', (HostGrant('n1', 64, 2, 16384, 1024),
                                        HostGrant('n2', 64, 2, 16384), HostGrant('n3', 32, 1, 6144)), 'h100')
 
 
@@ -99,12 +99,12 @@ def test_keeps_reservation_until_named_step_gone():
 
 
 def test_multinode_default_and_exact_override():
-    ledger = SlurmAdmission(SlurmGrant('1', (HostGrant('n1', 128, 4, 16384, 2048),
+    ledger = SlurmAdmission(SlurmGrant('1', (HostGrant('n1', 128, 4, 16384, 1024),
                                             HostGrant('n2', 128, 4, 16384))), SYSTEM, None)
     shape = job(1, nodes=2, gpus=8, ranks=4)
     assert not ledger.consider(shape, 16384)
     step = ledger.assign_resources(shape)
-    assert step.memory_mib == 14336 and step.get_total_gpus() == 8
+    assert step.memory_mib == 15360 and step.get_total_gpus() == 8
     assert '--ntasks=8' in step.command(MPI)
     assert '--nodes=1' in step.command(MPI, hook=True)
 
@@ -126,7 +126,7 @@ def test_managed_cgroup_cap_is_not_applied_to_other_hosts(monkeypatch):
 
     monkeypatch.setattr(slurm_steps, '_job_memory_limit', lambda job: 10000)
     grant = read_grant(ENV, make_query(DETAILS))
-    assert grant.hosts[0].usable_mib == 10000 - 2048
+    assert grant.hosts[0].usable_mib == 10000 - 1024
     assert grant.hosts[1].usable_mib == 16384
 
 
@@ -281,6 +281,87 @@ def test_runtime_uses_srun_with_unchanged_config(tmp_path, monkeypatch, profile,
     monkeypatch.setattr(run.parsl, 'load', load)
     with pytest.raises(Exit):
         run._run_engine(profile, tmp_path, 20 * 60)
+
+
+@pytest.mark.parametrize('mode', ['static', 'dynamic', 'dynamic-late-app'])
+def test_slurm_app_load_failure_only_fails_owned_jobs(tmp_path, monkeypatch, mode):
+    from parslbox.api import ParslBox
+    from parslbox.apps import app_registry
+    from parslbox.commands import run
+    from parslbox.commands.helpers import schedule_helpers
+    from parslbox.resource_manager import slurm_steps
+
+    profile = 'kestrel-gpu'
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(f'{profile}: {{mpi: {{backend: srun}}}}\n')
+    api = ParslBox(db_path=tmp_path / 'jobs.db', config_path=config_path)
+    env = tmp_path / 'env.sh'
+    env.touch()
+
+    def add(name, app, **kwargs):
+        path = tmp_path / name
+        path.mkdir()
+        (path / 'input.txt').touch()
+        ids, errors, _ = api.add_jobs([str(path)], app=app, config=profile, input_file='input.txt',
+                                     env_file=str(env), ranks_per_node=1, node_occupancy=0.25, **kwargs)
+        assert len(ids) == 1 and not errors
+        return ids[0]
+
+    healthy = add('healthy', 'python')
+
+    def add_broken_app_jobs():
+        ready = add('broken-ready', 'lammps')
+        restart = add('broken-restart', 'lammps', status='Restart')
+        competing = add('other-batch', 'lammps')
+        child = add('dependent', 'python', parents=[ready])
+        return ready, restart, competing, child
+
+    bad_jobs = add_broken_app_jobs() if mode != 'dynamic-late-app' else None
+    original_get_app = app_registry.get_app_instance
+
+    def load_app(name):
+        if name == 'lammps':
+            _, _, competing, _ = bad_jobs
+            run.database.claim_jobs(api.db_path, [competing], [], 'other-batch')
+            raise RuntimeError('broken app constructor')
+        return original_get_app(name)
+
+    def load_parsl(_):
+        nonlocal bad_jobs
+        if mode == 'dynamic-late-app':
+            bad_jobs = add_broken_app_jobs()
+
+    dispatched, cleanup = [], []
+
+    def dispatch(row, ctx, _):
+        dispatched.append(row['job_id'])
+        ctx.status_buffer.add_status_update(row['job_id'], status='Done')
+        return 'dispatched'
+
+    monkeypatch.setenv('SLURM_JOB_ID', '7')
+    monkeypatch.setattr(run.path_utils, 'DB_FILE', api.db_path)
+    monkeypatch.setattr(run.path_utils, 'PBX_CONFIG_FILE', config_path)
+    monkeypatch.setattr(run, 'setup_logging', lambda **_: None)
+    monkeypatch.setattr(run, 'signal', SimpleNamespace(SIGTERM=15, SIGINT=2, SIGALRM=14, signal=lambda *_: None))
+    monkeypatch.setattr(run, 'atexit', SimpleNamespace(register=lambda _: None))
+    monkeypatch.setattr(run.parsl, 'load', load_parsl)
+    monkeypatch.setattr(run.parsl, 'dfk', lambda: SimpleNamespace(cleanup=lambda: cleanup.append(True)))
+    monkeypatch.setattr(slurm_steps, 'read_grant', lambda: SlurmGrant('7', (HostGrant('n1', 128, 4, 16384),)))
+    monkeypatch.setattr(app_registry, 'get_app_instance', load_app)
+    monkeypatch.setattr(schedule_helpers, '_try_dispatch', dispatch)
+
+    run._run_engine(profile, tmp_path / 'run', 20 * 60, dynamic=mode != 'static')
+
+    ready, restart, competing, child = bad_jobs
+    assert dispatched == [healthy]
+    assert cleanup == [True]
+    assert api.get_job(healthy)['status'] == 'Done'
+    for job_id in (ready, restart):
+        assert api.get_job(job_id)['status'] == 'Failed'
+        assert api.get_job(job_id)['sched_job_id'] == '7'
+    assert api.get_job(child)['status'] == 'Ready'
+    other = api.get_job(competing)
+    assert (other['status'], other['sched_job_id']) == ('Submitted', 'other-batch')
 
 
 @pytest.mark.parametrize('managed,backend', [(True, 'mpich'), (False, 'srun')])

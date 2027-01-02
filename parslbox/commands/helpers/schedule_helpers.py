@@ -390,7 +390,10 @@ def dispatch_dynamic(
                 continue
             if not _ensure_app_loaded(job['app'], ctx):
                 if job['app'] not in ctx.deferred_launcher_apps:
-                    _fail_job(job['job_id'], ctx)
+                    if ctx.slurm_steps:
+                        fail_unloadable_slurm_jobs([job], ctx)
+                    else:
+                        _fail_job(job['job_id'], ctx)
                 continue
             if not ctx.job_tracker.parents_satisfied(job):
                 continue
@@ -559,6 +562,14 @@ def handle_completion(fut, ctx: SchedulerContext) -> None:
         )
     except Exception as e:
         logger.error(f"Job {job_id}: Failed to free resources: {e}")
+
+
+def fail_unloadable_slurm_jobs(jobs: list[dict], ctx: SchedulerContext) -> None:
+    """Fail only runnable app-load failures claimed by this Slurm batch."""
+    ready_ids = [job['job_id'] for job in jobs if job['status'] == 'Ready']
+    restart_ids = [job['job_id'] for job in jobs if job['status'] == 'Restart']
+    for job_id in database.claim_jobs(ctx.db_path, ready_ids, restart_ids, ctx.owner):
+        _fail_job(job_id, ctx)
 
 
 def _fail_job(job_id: int, ctx: SchedulerContext) -> None:

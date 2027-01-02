@@ -43,7 +43,7 @@ echo "$WORK/.venv/bin/activate"
 
 Select the `perlmutter-gpu` and `python` menu entries. The wizard creates `$WORK/config.yaml` and `$WORK/job_database_pbx.db`. If you reuse an existing config instead, work on a copy and merge blocks without duplicating top-level keys.
 
-Edit `$WORK/config.yaml`. Keep the generated Slurm template, `perlmutter-gpu.sched_opts`, and `perlmutter-gpu.mpi` settings. Replace both `source` placeholders with the absolute activation path printed above.
+Edit `$WORK/config.yaml`. Keep the generated Slurm template, `perlmutter-gpu.sched_opts`, and `perlmutter-gpu.mpi` settings. Add memory to the existing `sched_opts` block without removing its other directives or system keys. Replace both `source` placeholders with the absolute activation path printed above.
 
 ```yaml
 perlmutter-gpu:
@@ -52,6 +52,10 @@ perlmutter-gpu:
     module reset
     module load python
     source /absolute/path/to/your/tutorial-workspace/.venv/bin/activate
+  sched_opts: |
+    #SBATCH --constraint=gpu
+    #SBATCH --gpus-per-node=4
+    #SBATCH --mem=64G
 python:
   perlmutter-gpu:
     environment_setup: |
@@ -60,6 +64,10 @@ python:
       module load python
       source /absolute/path/to/your/tutorial-workspace/.venv/bin/activate
 ```
+
+The YAML example retains the generated `constraint=gpu` and `gpus-per-node=4` directives and adds 64 GiB per node for routine submissions. Do not replace that block with only the memory line. A nonempty YAML `sched_opts` block is used instead of the profile fallback, so preserve the other directives. The 64 GiB value is an example, not a PBX default. The tested command below explicitly supplies `--sched-opts '#SBATCH --mem=32G'`. The CLI value overrides the YAML value for this submission and preserves the tested 32 GiB request. For a one-off override, use `--sched-opts '#SBATCH --mem=64G'` or another eligible value.
+
+Custom Slurm templates and profile defaults from `get_default_sched_opts()` can also supply directives. Generated configs may include profile defaults, and empty or absent YAML `sched_opts` uses the selected profile fallback. For the same directive, precedence is `CLI/API > selected system YAML sched_opts or profile fallback > template`.
 
 The batch script runs `pbx_python_env_setup` before `pbx run`. ParslBox then runs the Python app's `environment_setup` before the test script. The resolved `mpi.backend: srun` always selects the same native exact application engine, with no YAML selector or mode stanza. Supported native application options keep their existing meaning.
 
@@ -86,7 +94,9 @@ pbx ls --tag first-test
 
 Record the ParslBox job ID. The app request is one node, one GPU, and one rank, while the Slurm grant below separately requests 128 CPUs, 4 GPUs, and 32G RAM. The app step requests one GPU from that grant. `--envfile pass` skips a per-job environment file but keeps the configured app setup.
 
-The `srun` path reads actual per-host CPU, GPU, and RAM grants. Application and hook steps use `--exact` without `--overlap`. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
+The `srun` path reads actual per-host CPU, GPU, and RAM grants, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Application and hook steps use `--exact` without `--overlap`. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
+
+Batch `--mem` is per node, not an app-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. Set `<app>.<system>.slurm_step_memory_mib` to override that request in MiB per node. For distributed-worker accounting limits and memory-heavy app budgeting, see [the resource-manager reference](../parslbox/resource_manager/README.md#memory-accounting-limitation).
 
 `pbx sbatch` requires `--queue` and writes its value verbatim as `#SBATCH --partition`. Do not omit it or leave it empty with the stock template. Create a fresh run directory and submit with your confirmed placeholders replaced.
 
@@ -105,7 +115,7 @@ pbx sbatch --config perlmutter-gpu --job-name pbx-first --queue "$NERSC_PARTITIO
   --sched-opts '#SBATCH --mem=32G'
 ```
 
-The generated profile also supplies `constraint=gpu` and `gpus-per-node=4`. Matching CLI directives override those keys rather than adding duplicates. The CPU, GPU, memory, and walltime values are example requests, not universal policy limits. Record the printed Slurm batch ID separately from the ParslBox job ID.
+The generated profile also supplies `constraint=gpu` and `gpus-per-node=4`; the YAML example retains them. Matching CLI directives override those keys rather than adding duplicates. The CPU, GPU, memory, and walltime values are example requests, not universal policy limits. PBX has no built-in universal 32 or 64 GiB default, and the tested 32 GiB request is explicit. If the final batch script has no memory directive, Slurm chooses the site or partition default. Record the printed Slurm batch ID separately from the ParslBox job ID.
 
 ## 4. Monitor and verify
 

@@ -34,6 +34,7 @@ from parslbox.commands.helpers.schedule_helpers import (
     dispatch_dynamic,
     dispatch_static,
     drain_completions,
+    fail_unloadable_slurm_jobs,
     _ensure_app_loaded,
 )
 from parslbox.database.status_buffer import StatusBuffer
@@ -363,6 +364,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
     app_instances = {}
     app_configs = {}
     mpi_configs = {}
+    unloadable_jobs = []
 
     for app_name in (unique_app_names if not local_run else ()):
         try:
@@ -397,13 +399,14 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
 
         except Exception as e:
             logger.error(f"Failed to load app '{app_name}': {e}")
+            app_instances.pop(app_name, None)
+            app_configs.pop(app_name, None)
+            mpi_configs.pop(app_name, None)
+            failed_jobs = [job for job in filtered_jobs if job['app'] == app_name]
             if managed:
-                parsl.dfk().cleanup()
-                raise typer.Exit(1) from e
-            # Mark all jobs of this app type as failed
-            failed_job_ids = [job['job_id'] for job in filtered_jobs if job['app'] == app_name]
-            database.update_jobs(db_path, job_ids=failed_job_ids, status="Failed")
-            # Remove these jobs from processing
+                unloadable_jobs.extend(failed_jobs)
+            else:
+                database.update_jobs(db_path, job_ids=[job['job_id'] for job in failed_jobs], status="Failed")
             filtered_jobs = [job for job in filtered_jobs if job['app'] != app_name]
 
     # Build the scheduling context shared by the dispatch engine.
@@ -427,6 +430,8 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         local_run=local_run,
         slurm_steps=managed,
     )
+    if unloadable_jobs:
+        fail_unloadable_slurm_jobs(unloadable_jobs, sched_ctx)
     if local_run:
         for app_name in unique_app_names:
             local_run.checkpoint()

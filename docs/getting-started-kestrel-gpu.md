@@ -46,7 +46,7 @@ echo "$WORK/.venv/bin/activate"
 
 Select the `kestrel-gpu` and `python` menu entries. The wizard creates `$WORK/config.yaml` and `$WORK/job_database_pbx.db`. If you reuse an existing config instead, work on a copy and merge blocks without duplicating top-level keys.
 
-Edit `$WORK/config.yaml`. Keep the generated Slurm template and `kestrel-gpu.mpi` settings. Replace both `source` placeholders with the absolute activation path printed above.
+Edit `$WORK/config.yaml`. Keep the generated Slurm template and `kestrel-gpu.mpi` settings. Add `sched_opts` to the existing `kestrel-gpu` block without removing its other keys or directives. Replace both `source` placeholders with the absolute activation path printed above.
 
 ```yaml
 kestrel-gpu:
@@ -55,6 +55,8 @@ kestrel-gpu:
     module reset
     module load python/3.13.12
     source /absolute/path/to/your/tutorial-workspace/.venv/bin/activate
+  sched_opts: |
+    #SBATCH --mem=64G
 python:
   kestrel-gpu:
     environment_setup: |
@@ -63,6 +65,10 @@ python:
       module load python/3.13.12
       source /absolute/path/to/your/tutorial-workspace/.venv/bin/activate
 ```
+
+The YAML example requests 64 GiB per node for routine submissions. Keep any generated directives and add the memory line rather than replacing them. The value is an example, not a PBX default. The tested command below explicitly supplies `--sched-opts '#SBATCH --mem=32G'`. The CLI value overrides the YAML value for this submission and preserves the tested 32 GiB request. For a one-off override, use `--sched-opts '#SBATCH --mem=64G'` or another eligible value.
+
+Custom Slurm templates and profile defaults from `get_default_sched_opts()` can also supply directives. Generated configs may include profile defaults, and empty or absent YAML `sched_opts` uses the selected profile fallback. For the same directive, precedence is `CLI/API > selected system YAML sched_opts or profile fallback > template`.
 
 The batch script runs `pbx_python_env_setup` before `pbx run`. ParslBox then runs the Python app's `environment_setup` before the test script. The resolved `mpi.backend: srun` selects the common application path for this Slurm profile without a YAML selector or stanza. Existing native configurations with `mpi.backend: srun` and supported options work unchanged.
 
@@ -101,9 +107,11 @@ pbx sbatch --config kestrel-gpu --job-name pbx-first --queue "$KESTREL_PARTITION
   --sched-opts '#SBATCH --mem=32G'
 ```
 
-The tested grant shape is 128 CPUs, 4 GPUs, and 32 GiB host RAM. Separately, the guide walks through a 15-minute example using that grant shape. The registered app requests one GPU and one rank. The values are example requests, not universal partition limits. `--queue` becomes `#SBATCH --partition`, and `--select` is the Slurm node count. Record the printed Slurm batch ID separately from the ParslBox job ID.
+The tested grant shape is 128 CPUs, 4 GPUs, and 32 GiB host RAM. Separately, the guide walks through a 15-minute example using that grant shape. The registered app requests one GPU and one rank. The values are example requests, not universal partition limits. `--queue` becomes `#SBATCH --partition`, and `--select` is the Slurm node count. Record the printed Slurm batch ID separately from the ParslBox job ID. PBX has no built-in universal 32 or 64 GiB default. The 32 GiB memory request is explicit. If the final batch script has no memory directive, Slurm chooses the site or partition default.
 
-The `srun` path reads the actual per-host CPU, GPU, and RAM grants from this batch allocation. Application and hook steps use `--exact` without `--overlap`. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
+The `srun` path reads the actual per-host CPU, GPU, and RAM grants from this batch allocation, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Application and hook steps use `--exact` without `--overlap`. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
+
+Batch `--mem` is per node, not an app-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. Set `<app>.<system>.slurm_step_memory_mib` to override that request in MiB per node.
 
 ## 4. Monitor and verify
 

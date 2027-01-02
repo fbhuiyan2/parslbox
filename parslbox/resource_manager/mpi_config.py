@@ -108,14 +108,6 @@ class MPIConfig:
         """Check if using list-based CPU binding."""
         return self.cpu_bind_method == "list"
 
-    def is_cores_binding(self) -> bool:
-        """Check if using srun-native cores CPU binding."""
-        return self.cpu_bind_method == "cores"
-
-    def is_threads_binding(self) -> bool:
-        """Check if using srun-native threads CPU binding."""
-        return self.cpu_bind_method == "threads"
-
 
 # Default MPI configurations per backend
 DEFAULT_MPI_CONFIGS = {
