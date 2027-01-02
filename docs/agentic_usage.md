@@ -39,6 +39,8 @@ For MCP `use_database`, a directory containing `.pbxlocal.yaml` or `.pbxremote.y
 
 An invalid `.pbxremote.yaml`, including a missing or mismatched database, prevents startup when that database is selected. `use_database` refuses the switch and keeps the previous binding. `create=true` does not bypass destination validation.
 
+MCP uses the pre-existing YAML set by `PBX_CONFIG_PATH` or selected with the `config_path` field of `use_database`. It does not generate or repair that file. Tool schemas suggest built-in profile names, with `submit_pbs_job` suggesting PBS profiles and `submit_slurm_job` suggesting Slurm profiles. The scheduler-specific suggestions guide argument selection. Profile suggestions do not validate the YAML or check the live target system.
+
 Every job tool prefixes its answer with the selected database:
 
 ```text
@@ -64,6 +66,12 @@ Check the returned `db:` line before acting on the result. Local execution requi
 
 The `local_*` tools remain Globus remote-project operations. They do not invoke the workstation runner. `submit_pbs_job` and `submit_slurm_job` remain HPC scheduler interfaces. See the [local PC workflow](local-pc-workflow.md) for CLI and Python examples.
 
+### HPC launch previews
+
+`get_command_lines` renders HPC launch commands without running them. Slurm previews render each job independently against synthetic profile capacity with placeholder hosts. They do not reproduce cross-job packing, runtime binding, or the actual Slurm grant.
+
+For an exact native `srun` step, the preview omits `--mem` when `<app>.<system>.slurm_step_memory_mib` is unset because runtime derives the request from the actual grant. A positive integer override adds a numeric `--mem` value in MiB. MCP prints a separate note when an exact-step preview has no override.
+
 ### Remote projects and removed arguments
 
 The four `local_*` tools manage the authoring copy of a [remote project](remote-workflow.md). The MCP `local_init` schema asks for an absolute `directory` because the server's working directory may differ from the caller's. The Python layer normalizes relative paths with `Path(directory).absolute()` rather than rejecting them in the schema. Use absolute paths in MCP calls so the intended project root is unambiguous.
@@ -74,6 +82,10 @@ The four `local_*` tools manage the authoring copy of a [remote project](remote-
 - A valid HPC destination marker or no marker submits directly from the server and needs scheduler access.
 - An invalid destination marker refuses submission.
 - A valid destination marker takes precedence over a stray authoring marker and reports a warning.
+
+One `submit_slurm_job` batch can mix exact native `srun` steps, OpenMPI `mpirun`, MPICH `mpiexec`, and self-launching apps. PBX resolves launchers per job. Self-launching apps choose their own launch behavior, and the system/app configuration supplies the backend for prefix consumers. No special submission argument is required.
+
+After direct submission, inspect the `apps:` summary. A missing app block or app-specific system entry does not prevent submission, but execution can fail. The summary reports `NO APP BLOCK` or `NO SYSTEM ENTRY` and can leave the executable unset. A missing top-level system block is different and raises a validation error before scheduler submission. The summary reports configuration state rather than providing a live execution check.
 
 The `local_*` tools refuse to manage the HPC copy. `no_local` was removed from both submission tools and has no replacement argument. Python `local_*` names are unchanged. The separate `local` system profile uses an ordinary workstation database and `run_local`, not these Globus project tools.
 

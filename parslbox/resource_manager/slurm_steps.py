@@ -236,6 +236,8 @@ class StepPlan:
 
     @classmethod
     def from_assignment(cls, assignment, ranks, grant=None):
+        if grant is not None and assignment.memory_mib is None:
+            raise ValueError('An exact Slurm step requires an assigned memory budget')
         return cls(StepShape.from_assignment(assignment, ranks), tuple(assignment.hostnames),
                    assignment.memory_mib, slurm_step_name(grant.job_id, assignment.job_id) if grant else 'pbx-preview',
                    grant.gpu_type if grant else '')
@@ -254,8 +256,9 @@ class StepPlan:
                 f'--nodes={1 if hook else self.shape.nodes}', '--nodelist=' + ','.join(self.hosts[:1] if hook else self.hosts),
                 f'--ntasks={1 if hook else self.shape.ranks * self.shape.nodes}',
                 f'--ntasks-per-node={1 if hook else self.shape.ranks}',
-                f'--cpus-per-task={1 if hook else self.shape.cpus_per_rank}', '--cpu-bind=threads',
-                f'--mem={self.memory_mib if self.memory_mib is not None else "<grant-dependent>"}']
+                f'--cpus-per-task={1 if hook else self.shape.cpus_per_rank}', '--cpu-bind=threads']
+        if self.memory_mib is not None:
+            args.append(f'--mem={self.memory_mib}')
         if hook or not self.shape.gpus_per_node:
             args.append('--gres=none')
             # Hide even inherited batch devices when task/cgroup is not active.

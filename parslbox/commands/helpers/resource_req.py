@@ -364,6 +364,7 @@ def build_command_lines(jobs: List[dict], system_name: str,
         except Exception as exc:
             mpi_errors[app] = f"Error loading MPI config for app '{app}': {exc}"
     rows = []
+    missing_step_memory = False
 
     tmp_dir = tempfile.mkdtemp(prefix="pbx_cmdline_preview_")
     try:
@@ -407,6 +408,7 @@ def build_command_lines(jobs: List[dict], system_name: str,
                         mpi_cfg, job.get('mpi_opts'),
                         from_worker_step=getattr(sys_config, 'SLURM_DISTRIBUTED_WORKERS', False),
                     )
+                    missing_step_memory |= plan.memory_mib is None
                 else:
                     if not slurm:
                         assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
@@ -422,4 +424,7 @@ def build_command_lines(jobs: List[dict], system_name: str,
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    return {"system": system_name, "jobs": rows}
+    preview = {"system": system_name, "jobs": rows}
+    if missing_step_memory:
+        preview["notes"] = ["Without an override, step memory is calculated from the actual Slurm allocation."]
+    return preview

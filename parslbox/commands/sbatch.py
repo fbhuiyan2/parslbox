@@ -126,6 +126,8 @@ def sbatch(
     """
     Generate and submit a SLURM job script for running parslbox workflows.
 
+    One batch can mix jobs that use different launchers.
+
     Use --sched-opts to pass extra #SBATCH directives. This flag can be repeated.
     Directives that match a key already in the template will override it;
     new directives are appended.

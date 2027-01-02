@@ -65,10 +65,10 @@ def summarize_app_configs(
 ) -> List[Dict[str, Any]]:
     """Resolve what each app will actually run with on `config_name`.
 
-    An app whose per-system block is missing still submits and still runs --
-    `load_app_config` returns {} and the executable ends up empty. Reporting
-    the three cases apart is what separates "edited the right block" from
-    "edited a block with the same shape and a different name".
+    A missing app or per-system app block does not block submission.
+    `load_app_config` returns {}, so required executable settings can be
+    missing and execution can fail. Report each condition separately so
+    users know which block to fix.
 
     `env_state` is one of: 'configured', 'no_system_entry', 'no_app_block'.
     """

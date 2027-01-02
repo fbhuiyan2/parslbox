@@ -1249,6 +1249,18 @@ class TestResourceAndCommandLineTools:
         assert "1 [1N/4G] mpiexec -n 4 ..." in out
         assert "2: error: bad mpi stanza" in out
 
+    def test_command_lines_prints_preview_note_on_separate_line(self):
+        import parslbox.mcp.mcp_server as m
+        note = "Without an override, step memory is calculated from the actual Slurm allocation."
+        preview = {"system": "kestrel-cpu", "notes": [note], "jobs": [
+            {"job_id": 1, "app": "python", "resources": "1N/CPU",
+             "command": "srun --exact", "error": None},
+        ]}
+        with patch.object(m.pbx, "command_lines", return_value=preview):
+            out = m.get_command_lines(MagicMock(model_dump=lambda: {
+                "system": "kestrel-cpu", "job_ids": [1]}))
+        assert out.splitlines()[-2:] == ["1 [1N/CPU] srun --exact", note]
+
     def test_an_unknown_system_comes_back_as_a_message_not_a_crash(self):
         from unittest.mock import patch, MagicMock
         import parslbox.mcp.mcp_server as m
@@ -1340,6 +1352,15 @@ class TestSubmitToolsAdvertiseTheEnvSetupWarning:
         for name, desc in self._descriptions().items():
             assert "pbx_python_env_setup" in desc, name
             assert "command not found" in desc, name
+            assert "does not block submission, but execution may still fail" in desc, name
+
+    def test_each_tool_advertises_only_its_scheduler_profiles(self):
+        from parslbox.system_configs.loader import get_system_specs
+
+        for name, scheduler in [("submit_pbs_job", "PBS"), ("submit_slurm_job", "SLURM")]:
+            desc = self._descriptions()[name]
+            for profile in get_system_specs():
+                assert (f"'{profile['name']}'" in desc) == (profile["scheduler"] == scheduler)
 
 
 def test_mcp_local_catalog_registration_and_sizing(tmp_path, monkeypatch):

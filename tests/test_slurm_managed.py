@@ -147,17 +147,29 @@ def test_multinode_default_and_exact_override():
     assert rm.free_node_capacity() == 0
     step = StepPlan.from_assignment(assignment, 4, grant)
     assert '--ntasks=8' in step.command(MPI)
+    assert '--mem=15360' in step.command(MPI)
     assert '--nodes=1' in step.command(MPI, hook=True)
+    assert '--mem=15360' in step.command(MPI, hook=True)
 
 
-def test_preview_marks_unknown_ram_without_synthetic_binding(tmp_path):
+@pytest.mark.parametrize('override_mib', [None, 4096])
+def test_preview_only_renders_explicit_memory_without_synthetic_binding(tmp_path, override_mib):
     from parslbox.commands.helpers.resource_req import build_command_lines
 
     config = tmp_path / 'config.yaml'
-    config.write_text('kestrel-gpu:\n  mpi:\n    backend: srun\n')
+    yaml = 'kestrel-gpu:\n  mpi:\n    backend: srun\n'
+    if override_mib is not None:
+        yaml += f'python:\n  kestrel-gpu:\n    slurm_step_memory_mib: {override_mib}\n'
+    config.write_text(yaml)
     result = build_command_lines([dict(job(1, gpus=2), app='python')], 'kestrel-gpu', config)
     command = result['jobs'][0]['command']
-    assert '--mem=<grant-dependent>' in command
+    assert 'grant-dependent' not in command
+    if override_mib is None:
+        assert '--mem=' not in command
+        assert result['notes'] == ['Without an override, step memory is calculated from the actual Slurm allocation.']
+    else:
+        assert f'--mem={override_mib}' in command
+        assert 'notes' not in result
     assert '--gpus-per-task=2' in command
     assert 'mask_cpu:' not in command
 

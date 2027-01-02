@@ -11,7 +11,7 @@ import pytest
 
 from parslbox.apps.app_registry import APP_FACTORY
 from parslbox.mcp import schemas
-from parslbox.system_configs.loader import get_available_systems
+from parslbox.system_configs.loader import get_available_systems, get_system_specs
 
 
 def _quoted(text):
@@ -22,18 +22,17 @@ class TestSchemaDescriptionsAreGenerated:
     """Each of these was a hand-typed list. The point of the change is that
     adding a system or an app cannot leave one of them behind."""
 
-    @pytest.mark.parametrize("schema,field,accepts_local", [
-        (schemas.AddJobSchema, "config", True),
-        (schemas.QSubSchema, "config", False),
-        (schemas.SBatchSchema, "config", False),
-        (schemas.ResourceRequirementsSchema, "system", True),
-        (schemas.CommandLinesSchema, "system", True),
+    @pytest.mark.parametrize("schema,field,scheduler", [
+        (schemas.AddJobSchema, "config", None),
+        (schemas.QSubSchema, "config", "PBS"),
+        (schemas.SBatchSchema, "config", "SLURM"),
+        (schemas.ResourceRequirementsSchema, "system", None),
+        (schemas.CommandLinesSchema, "system", None),
     ])
-    def test_the_field_names_every_applicable_system(self, schema, field, accepts_local):
+    def test_the_field_names_every_applicable_system(self, schema, field, scheduler):
         desc = schema.model_fields[field].description
-        systems = set(get_available_systems())
-        if not accepts_local:
-            systems.remove("local")
+        systems = {spec["name"] for spec in get_system_specs()
+                   if scheduler is None or spec["scheduler"] == scheduler}
         assert _quoted(desc) == systems, field
 
     def test_the_app_field_names_every_builtin(self):

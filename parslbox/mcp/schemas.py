@@ -4,14 +4,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from typing import List, Literal, Optional, Union
 
 from parslbox.apps.app_registry import APP_FACTORY
-from parslbox.system_configs.loader import get_available_systems
-from parslbox.system_configs.local import LOCAL_PROFILE
+from parslbox.system_configs.loader import get_system_specs
 
-# Built from the registries at import, not retyped. These lists appeared in
-# five descriptions by hand and had already drifted -- 'orca' was missing from
-# the app list, so no agent could learn the app existed.
-_SYSTEMS = ", ".join(f"'{s}'" for s in get_available_systems())
-_HPC_SYSTEMS = ", ".join(f"'{s}'" for s in get_available_systems() if s != LOCAL_PROFILE)
+# Use the same registry as system discovery so these lists do not drift.
+_SYSTEM_SPECS = get_system_specs()
+_SYSTEMS = ", ".join(f"'{s['name']}'" for s in _SYSTEM_SPECS)
+_PBS_SYSTEMS = ", ".join(f"'{s['name']}'" for s in _SYSTEM_SPECS if s['scheduler'] == 'PBS')
+_SLURM_SYSTEMS = ", ".join(f"'{s['name']}'" for s in _SYSTEM_SPECS if s['scheduler'] == 'SLURM')
 _BUILTIN_APPS = ", ".join(f"'{a}'" for a in APP_FACTORY)
 
 
@@ -336,7 +335,7 @@ class QSubSchema(McpSchema):
     """Schema for generating and submitting a PBS job via ParslBox."""
 
     config: str = Field(
-        description=f"HPC submission profile. Options: {_HPC_SYSTEMS}. local is not accepted.",
+        description=f"PBS submission profile. Options: {_PBS_SYSTEMS}. local is not accepted.",
     )
 
     job_name: str = Field(
@@ -435,7 +434,7 @@ class SBatchSchema(McpSchema):
     """Schema for generating and submitting a SLURM job via ParslBox."""
 
     config: str = Field(
-        description=f"HPC submission profile. Options: {_HPC_SYSTEMS}. local is not accepted.",
+        description=f"Slurm submission profile. Options: {_SLURM_SYSTEMS}. local is not accepted.",
     )
 
     job_name: str = Field(
