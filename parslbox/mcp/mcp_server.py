@@ -372,16 +372,17 @@ def _remote_lines(status: dict) -> list:
     name="submit_pbs_job",
     description=(
         "Submit a PBS job via ParslBox.qsub.\n\n"
-        "Takes configuration (system config name, job name, queue, select, walltime, project) "
-        "plus optional run directory, apps, tags, retries, and sched_opts for extra PBS directives. "
+        f"{QSubSchema.model_fields['config'].description} "
+        "Takes job name, queue, select, walltime, and optional project, "
+        "run directory, apps, tags, retries, and sched_opts for extra PBS directives. "
         "Walltime defaults to minutes; supports h/d suffixes (e.g., 90, 4.25h, 3.5d). "
         "Set respawn=N to enable a self-respawn chain: at walltime, in-flight jobs are "
         "marked Restart and the next link is auto-submitted, until all jobs finish or "
         "respawn reaches 0. Returns a short message describing whether submission succeeded, "
         "including an `apps:` line resolving each app in the submission to its executable "
         "and env block on the target system (env:configured / NO SYSTEM ENTRY / NO APP BLOCK). "
-        "Check that line: a missing block still submits and still runs, with an empty "
-        "executable. A `pbx_python_env_setup: NOT SET UP` line may also appear; that one is more "
+        "A missing app or per-system app block does not block submission, but execution may still fail. "
+        "A `pbx_python_env_setup: NOT SET UP` line may also appear; that one is more "
         "serious, because the system's `pbx_python_env_setup` has no command activating an "
         "environment and the job will die with `pbx: command not found` once the nodes are "
         "allocated. Cancel with the command given there if either looks wrong."
@@ -432,17 +433,19 @@ def submit_pbs_job(params: QSubSchema) -> str:
 @mcp.tool(
     name="submit_slurm_job",
     description=(
-        "Submit a SLURM job via ParslBox.sbatch.\n\n"
-        "Takes configuration (system config name, job name, partition, nodes, walltime, project) "
-        "plus optional run directory, apps, tags, retries, and sched_opts for extra SLURM directives. "
+        "Submit a SLURM job via ParslBox.sbatch. One batch can mix apps using exact srun, "
+        "OpenMPI mpirun, MPICH mpiexec, or their own launcher.\n\n"
+        f"{SBatchSchema.model_fields['config'].description} "
+        "Takes job name, partition, nodes, walltime, and optional project, "
+        "run directory, apps, tags, retries, and sched_opts for extra SLURM directives. "
         "Walltime defaults to minutes; supports h/d suffixes (e.g., 90, 4.25h, 3.5d). "
         "Set respawn=N to enable a self-respawn chain: at walltime, in-flight jobs are "
         "marked Restart and the next link is auto-submitted, until all jobs finish or "
         "respawn reaches 0. Returns a short message describing whether submission succeeded, "
         "including an `apps:` line resolving each app in the submission to its executable "
         "and env block on the target system (env:configured / NO SYSTEM ENTRY / NO APP BLOCK). "
-        "Check that line: a missing block still submits and still runs, with an empty "
-        "executable. A `pbx_python_env_setup: NOT SET UP` line may also appear; that one is more "
+        "A missing app or per-system app block does not block submission, but execution may still fail. "
+        "A `pbx_python_env_setup: NOT SET UP` line may also appear; that one is more "
         "serious, because the system's `pbx_python_env_setup` has no command activating an "
         "environment and the job will die with `pbx: command not found` once the nodes are "
         "allocated. Cancel with the command given there if either looks wrong."
@@ -682,6 +685,7 @@ def get_resource_requirements(params: ResourceRequirementsSchema) -> str:
     name="get_command_lines",
     description=(
         "Preview local or HPC launches; nothing runs. HPC hostnames are placeholders. "
+        "Slurm previews use profile capacity per job, not a live allocation or a packing plan. "
         "Local previews assume the MCP server host is idle.\n\n"
         "Returns one line per job, so name the jobs you care about rather than "
         "asking for a whole large database."
@@ -704,6 +708,7 @@ def get_command_lines(params: CommandLinesSchema) -> str:
             lines.append(f"{r['job_id']}: error: {r['error']}")
         else:
             lines.append(f"{r['job_id']} [{r['resources']}] {r['command']}")
+    lines.extend(preview.get("notes", []))
     return "\n".join(lines)
 
 

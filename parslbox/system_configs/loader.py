@@ -12,10 +12,9 @@ from parslbox.system_configs.aurora_gpu import AuroraGpuConfig
 from parslbox.system_configs.lcrc_swing import LcrcSwingConfig
 from parslbox.system_configs.lcrc_improv import LcrcImprovConfig
 from parslbox.system_configs.pinnacles_cenvalarc import PinnaclesCenvalarcConfig
-from parslbox.system_configs.perlmutter_gpu import PerlmutterGpuConfig
-from parslbox.system_configs.perlmutter_cpu import PerlmutterCpuConfig
-from parslbox.system_configs.perlmutter_gpu_srun import PerlmutterGpuSrunConfig
-from parslbox.system_configs.kestrel_cpu import KestrelCpuConfig
+from parslbox.system_configs.perlmutter_gpu import PerlmutterGpuConfig, PerlmutterGpuSimpleConfig
+from parslbox.system_configs.perlmutter_cpu import PerlmutterCpuConfig, PerlmutterCpuSimpleConfig
+from parslbox.system_configs.kestrel_cpu import KestrelCpuConfig, KestrelCpuSimpleConfig
 from parslbox.system_configs.kestrel_gpu import KestrelGpuConfig
 from parslbox.system_configs.delta_cpu import DeltaCpuConfig
 from parslbox.system_configs.delta_gpu import DeltaGpuConfig
@@ -43,10 +42,10 @@ CONFIG_FACTORIES = {
     "pinnacles-cenvalarc": PinnaclesCenvalarcConfig,
     "perlmutter-gpu": PerlmutterGpuConfig,
     "perlmutter-cpu": PerlmutterCpuConfig,
-    # srun launcher variant — distributes workers across compute nodes instead of
-    # concentrating them on the head node. Use for runs > ~10k workers.
-    "perlmutter-gpu-srun": PerlmutterGpuSrunConfig,
+    "perlmutter-gpu-simple": PerlmutterGpuSimpleConfig,
+    "perlmutter-cpu-simple": PerlmutterCpuSimpleConfig,
     "kestrel-cpu": KestrelCpuConfig,
+    "kestrel-cpu-simple": KestrelCpuSimpleConfig,
     "kestrel-gpu": KestrelGpuConfig,
     "delta-cpu": DeltaCpuConfig,
     "delta-gpu": DeltaGpuConfig,

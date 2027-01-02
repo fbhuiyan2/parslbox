@@ -10,8 +10,7 @@ class LammpsApp(AppBase):
 
     CPU jobs run `lmp -in <input>`. GPU jobs run the GPU package:
     `lmp -sf gpu -pk gpu N -in <input>`, where N is the number of GPUs each
-    rank can see (one for srun `map_gpu` or a per-rank wrapper script; every
-    GPU on the node when nothing isolates them). The GPU package needs a
+    rank can see (from the Slurm step, MPI wrapper, or unmasked node). The GPU package needs a
     LAMMPS built with it; for a Kokkos build use `lammps-kk`. On a GPU system a
     job gets all GPUs unless `--nocc` is given, so add `--nocc 1.0` (or any
     occupancy) to run this app on CPUs. `OMP_NUM_THREADS` is set to 1 after

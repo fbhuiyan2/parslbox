@@ -10,14 +10,17 @@ from parslbox.apps.qe import QeApp
 from parslbox.database import database
 from parslbox.system_configs.loader import get_system_config
 
-MAP_GPU = "srun --ntasks 4 --gpu-bind=map_gpu:0,1,2,3"
+STEP_ONE = "srun --exact --ntasks=4 --gpus-per-task=1"
 WRAPPER = "mpiexec -n 4 --ppn 4 ./gpu_wrapper_pbx_cuda_7.sh"
-MASK_GPU = "srun --ntasks 2 --gpu-bind=mask_gpu:0x3,0xc"
+STEP_TWO = "srun --exact --ntasks=2 --gpus-per-task=2"
 PLAIN = "mpiexec -n 4 --ppn 4"
 
 
-def _mpi(rpn, hosts=("n0",)):
-    return {"PBX_RANKS_PER_NODE": str(rpn), "PBX_HOSTNAMES": ",".join(hosts)}
+def _mpi(rpn, hosts=("n0",), *, prefix=None):
+    mpi = {"PBX_RANKS_PER_NODE": str(rpn), "PBX_HOSTNAMES": ",".join(hosts)}
+    if prefix in (STEP_ONE, STEP_TWO):
+        mpi["PBX_SLURM_GPUS_PER_RANK"] = 1 if prefix == STEP_ONE else 2
+    return mpi
 
 
 def _kwargs(config="polaris", prefix=PLAIN, in_file="md.tpr", gpus=0,
@@ -59,11 +62,11 @@ class TestHelpers:
         assert app_helpers.read_text_safe(tmp_path / "missing") is None
 
     @pytest.mark.parametrize("prefix,total,rpn,expected", [
-        (MAP_GPU, 4, 4, 1), (WRAPPER, 4, 4, 1), (MASK_GPU, 4, 2, 2),
+        (STEP_ONE, 4, 4, 1), (WRAPPER, 4, 4, 1), (STEP_TWO, 4, 2, 2),
         (PLAIN, 4, 4, 4), (PLAIN, 2, 2, 2)])
     def test_gpus_visible_per_rank_matches_lammps_kk(self, prefix, total, rpn, expected):
         """lammps-kk is the reference for `-k on g N`; plain LAMMPS must agree."""
-        mpi = _mpi(rpn)
+        mpi = _mpi(rpn, prefix=prefix)
         got = app_helpers.gpus_visible_per_rank(prefix, total, 4, mpi)
         assert got == expected
         kk = LammpsKokkosApp().get_command_template(**_kwargs(
@@ -238,9 +241,9 @@ class TestLammpsCommand:
         assert self._cmd() == f"{PLAIN} lmp -in in.x"
 
     @pytest.mark.parametrize("prefix,total,rpn,n", [
-        (MAP_GPU, 4, 4, 1), (WRAPPER, 4, 4, 1), (MASK_GPU, 4, 2, 2), (PLAIN, 4, 4, 4)])
+        (STEP_ONE, 4, 4, 1), (WRAPPER, 4, 4, 1), (STEP_TWO, 4, 2, 2), (PLAIN, 4, 4, 4)])
     def test_gpu_package_gpu_count_follows_the_binding(self, prefix, total, rpn, n):
-        cmd = self._cmd(prefix=prefix, gpus=total, mpi=_mpi(rpn))
+        cmd = self._cmd(prefix=prefix, gpus=total, mpi=_mpi(rpn, prefix=prefix))
         assert cmd.endswith(f"lmp -sf gpu -pk gpu {n} -in in.x")
 
     def test_app_args_ride_along_with_the_input(self):

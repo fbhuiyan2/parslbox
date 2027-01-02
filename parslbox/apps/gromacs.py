@@ -66,7 +66,9 @@ class GromacsApp(AppBase):
         args = ["mdrun", "-deffnm", stem, "-s", tpr, "-cpi", f"{stem}.cpt"]
         rest_flags = rest.split()
         if "-ntomp" not in rest_flags:
-            if local:
+            if 'PBX_SLURM_CPUS_PER_RANK' in mpi_commands:
+                threads = mpi_commands['PBX_SLURM_CPUS_PER_RANK']
+            elif local:
                 threads = max(1, int(mpi_commands['PBX_CORES_PER_NODE']) // ranks_per_node(mpi_commands))
             else:
                 threads = threads_per_rank(system_config, total_gpus, mpi_commands)

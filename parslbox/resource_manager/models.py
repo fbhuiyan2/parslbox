@@ -56,6 +56,15 @@ class NodeResource:
     job_cpu_assignments: Dict[int, List[int]] = field(default_factory=dict)  # job_id -> assigned core IDs
     job_gpu_assignments: Dict[int, List[int]] = field(default_factory=dict)  # job_id -> assigned GPU IDs
     health_tracker: NodeHealthTracker = field(default_factory=NodeHealthTracker)  # Health tracking for fault tolerance
+    memory_mib: int | None = None
+    job_memory_mib: Dict[int, int] = field(default_factory=dict)
+    exclusive_job: int | None = None
+
+    @property
+    def available_memory_mib(self) -> int | None:
+        if self.memory_mib is None:
+            return None
+        return self.memory_mib - sum(self.job_memory_mib.values())
     
     def _get_available_cores(self) -> List[int]:
         """Get list of available cores excluding any excluded cores."""
@@ -318,6 +327,10 @@ class NodeResource:
             # For single-node jobs, update occupancy based on actual core usage
             self._update_cpu_occupancy()
         
+        self.job_memory_mib.pop(job_id, None)
+        if self.exclusive_job == job_id:
+            self.exclusive_job = None
+
         # Remove job from assigned jobs list
         self.assigned_jobs.remove(job_id)
         logger.debug(f"Freed resources for job {job_id} on node {self.node_id}")
@@ -434,7 +447,14 @@ class ResourceAssignment:
     gpu_assignments: List[Dict[int, List[int]]] = field(default_factory=list)  # [node][rank] -> GPU IDs
     cpu_assignments: List[Dict[int, List[int]]] = field(default_factory=list)  # [node][rank] -> CPU core IDs
     node_occupancy: float = 1.0  # Node occupancy for CPU-only jobs
-    
+    memory_mib: int | None = None  # Per-host reservation, when known
+
+    def cpu_count(self, node_idx: int) -> int:
+        return len({cpu for ids in self.cpu_assignments[node_idx].values() for cpu in ids})
+
+    def gpu_count(self, node_idx: int) -> int:
+        return len({gpu for ids in self.gpu_assignments[node_idx].values() for gpu in ids})
+
     def __post_init__(self):
         """Validate the assignment."""
         if len(self.node_ids) != len(self.hostnames):

@@ -176,6 +176,10 @@ class ConfigGenerator:
 
         # env_setup (empty with guiding comments)
         output += "    env_setup: |              # Shell commands to make MPI available\n"
+        if backend == "srun":
+            output += "      # Site MPI setup (runs before app's environment_setup)\n"
+            output += '    # add: ["--mpi=pmi2"]     # Optional site MPI plugin\n'
+            return output
         output += "      # module load openmpi   # (runs before app's environment_setup)\n"
 
         # use_gpu_wrapper
@@ -199,9 +203,9 @@ class ConfigGenerator:
         # cpu_bind_method
         cpu_bind = mpi_config.get("cpu_bind_method", "none")
         if cpu_bind and cpu_bind != "none":
-            output += f"    cpu_bind_method: {cpu_bind}     # Options: none, rankfile, list, depth, depth <N>, cores, threads (srun)\n"
+            output += f"    cpu_bind_method: {cpu_bind}     # Options: none, rankfile, list, depth, depth <N>\n"
         else:
-            output += "    # cpu_bind_method: none    # Options: none, rankfile, list, depth, depth <N>, cores, threads (srun)\n"
+            output += "    # cpu_bind_method: none    # Options: none, rankfile, list, depth, depth <N>\n"
 
         # add
         add_list = mpi_config.get("add")
@@ -264,7 +268,14 @@ class ConfigGenerator:
                 output += "      # module load ...\n"
                 output += "    # Optional: Override system MPI settings for this app\n"
                 output += "    # mpi:\n"
-                output += "    #   cpu_bind_method: rankfile\n"
+                try:
+                    backend = get_system_config(sys_name).MPI_BACKEND
+                except ValueError:
+                    backend = None
+                if backend == "srun":
+                    output += '    #   add: ["--mpi=pmi2"]     # Optional site MPI plugin\n'
+                else:
+                    output += "    #   cpu_bind_method: rankfile\n"
                 output += "\n"
 
         return output

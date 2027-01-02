@@ -7,6 +7,7 @@ and scheduling for jobs across HPC systems.
 
 import logging
 import time
+from fractions import Fraction
 from typing import List, Dict, Optional, TYPE_CHECKING
 
 from .models import NodeResource, JobResourceSpec, ResourceAssignment, create_job_resource_spec
@@ -18,6 +19,7 @@ from .job_tracker import JobTracker
 
 if TYPE_CHECKING:
     from parslbox.system_configs.base_sysconf import SystemConfig
+    from .slurm_steps import SlurmGrant
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +37,8 @@ class ResourceManager:
     with intelligent resource sharing.
     """
     
-    def __init__(self, system_config: 'SystemConfig', job_tracker: JobTracker):
+    def __init__(self, system_config: 'SystemConfig', job_tracker: JobTracker, *,
+                 slurm_grant: Optional['SlurmGrant'] = None):
         """
         Initialize the resource manager.
         
@@ -45,13 +48,15 @@ class ResourceManager:
         """
         self.system_config = system_config
         self.job_tracker = job_tracker
+        self.slurm_grant = slurm_grant
+        self._unfitting_jobs = set()
         self.nodes: List[NodeResource] = []
         self.job_assignments: Dict[int, ResourceAssignment] = {}
         self._backlogged_jobs_set: set = set()  # Track job IDs in backlog
         
         # Initialize CPU affinity manager
         self.cpu_affinity_manager = CPUAffinityManager(
-            system_config.WORKER_CPU_AFFINITY,
+            getattr(system_config, "WORKER_CPU_AFFINITY", None),
             system_config.CORES_PER_NODE
         )
         
@@ -65,6 +70,11 @@ class ResourceManager:
     
     def _initialize_nodes(self) -> None:
         """Initialize node resources from system configuration."""
+        if self.slurm_grant is not None:
+            self.nodes = [NodeResource(f'node-{i}', host.host, host.gpus, host.cpus,
+                                       memory_mib=host.usable_mib)
+                          for i, host in enumerate(self.slurm_grant.hosts)]
+            return
         try:
             total_nodes, total_gpus = self.system_config.detect_resources()
             gpus_per_node = total_gpus//total_nodes #self.system_config.GPUS_PER_NODE
@@ -144,7 +154,7 @@ class ResourceManager:
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to get SLURM hostnames: {e}")
     
-    def assign_resources(self, job: dict) -> ResourceAssignment:
+    def assign_resources(self, job: dict, memory_mib: int | None = None) -> ResourceAssignment:
         """
         Assign resources to a job based on its metadata.
         
@@ -178,8 +188,10 @@ class ResourceManager:
             if resource_spec.job_id in self.job_assignments:
                 raise ValueError(f"Job {resource_spec.job_id} already has resources assigned")
             
-            # Classify job type and assign resources accordingly
-            if self._is_subnode_job(resource_spec):
+            # The grant changes the inventory, not the application launcher.
+            if self.slurm_grant is not None:
+                assignment = self._assign_from_grant(resource_spec, memory_mib)
+            elif self._is_subnode_job(resource_spec):
                 if resource_spec.is_gpu_job():
                     assignment = self._assign_subnode_gpu_job(resource_spec)
                 else:
@@ -203,6 +215,77 @@ class ResourceManager:
             # claim). Silently backlogging here conflated the two modes.
             raise
     
+    def _grant_request(self, spec):
+        if spec.ranks_per_node < 1:
+            raise InvalidResourceSpec("ranks_per_node must be at least one")
+        capacity = self.system_config.CORES_PER_NODE - len(getattr(self.system_config, 'EXCLUDE_CORES', None) or [])
+        gpu_capacity = self.system_config.GPUS_PER_NODE
+        gpus, remainder = divmod(spec.ngpus, spec.num_nodes)
+        if remainder or gpus > gpu_capacity or (gpus and spec.is_multinode_job() and gpus != gpu_capacity):
+            raise InvalidResourceSpec('Multi-node GPU jobs require whole-node GPU counts')
+        cpus = gpus * max(1, capacity // gpu_capacity) if gpus else max(1, int(capacity * spec.node_occupancy))
+        return cpus, gpus, not self._is_subnode_job(spec)
+
+    def _fit_granted_nodes(self, spec, memory_mib, *, idle=False):
+        if memory_mib is not None and (type(memory_mib) is not int or memory_mib < 1):
+            raise ValueError('slurm_step_memory_mib must be a positive integer')
+        cpus, gpus, whole = self._grant_request(spec)
+        candidates = []
+        for node in self.nodes:
+            if not idle and (node.exclusive_job is not None or (whole and node.assigned_jobs)):
+                continue
+            free_cpus = node.total_cores if idle else len(node.available_core_ids)
+            free_gpus = node.total_gpus if idle else len(node.available_gpu_ids)
+            if cpus > free_cpus or gpus > free_gpus:
+                continue
+            share = max(Fraction(cpus, node.total_cores), Fraction(gpus, node.total_gpus) if gpus else 0)
+            mem = memory_mib if memory_mib is not None else max(1, int(share * node.memory_mib))
+            if mem <= (node.memory_mib if idle else node.available_memory_mib):
+                candidates.append((node, mem))
+        if len(candidates) >= spec.num_nodes:
+            return candidates[:spec.num_nodes]
+        return []
+
+    def consider(self, job, memory_mib=None):
+        """Check grant fit without claiming any resources."""
+        try:
+            spec = create_job_resource_spec(job)
+            if self._fit_granted_nodes(spec, memory_mib):
+                return True
+            if spec.job_id not in self._unfitting_jobs and not self._fit_granted_nodes(spec, memory_mib, idle=True):
+                logger.warning('Job %s cannot fit the Slurm CPU/GPU/RAM grant even when idle.', spec.job_id)
+                self._unfitting_jobs.add(spec.job_id)
+            return False
+        except (ValueError, InvalidResourceSpec):
+            return True  # Real assignment reports an invalid request through the ordinary Failed path.
+
+    def _assign_from_grant(self, spec, memory_mib):
+        selected = self._fit_granted_nodes(spec, memory_mib)
+        if not selected:
+            raise InsufficientResources('No matching Slurm CPU/GPU/RAM capacity is currently free')
+        cpus, gpus, whole = self._grant_request(spec)
+        # Uniform reservation works with launchers that accept a single per-node memory amount.
+        mem = min(amount for _, amount in selected)
+        assignment = ResourceAssignment(spec.job_id, [n.node_id for n, _ in selected],
+                                        [n.hostname for n, _ in selected],
+                                        node_occupancy=spec.node_occupancy, memory_mib=mem)
+        for idx, (node, _) in enumerate(selected):
+            if gpus:
+                gpu_ids, cpu_blocks = node.assign_gpu_job(spec.job_id, gpus, cpus // gpus)
+                cores_by_gpu = dict(zip(gpu_ids, cpu_blocks))
+                rank_gpus = distribute_gpus(gpu_ids, spec.ranks_per_node)
+                rank_cpus = [[c for g in ids for c in cores_by_gpu[g]] for ids in rank_gpus]
+            else:
+                cores = node.assign_cpu_job(spec.job_id, cpus)
+                rank_cpus = distribute_cores(cores, spec.ranks_per_node)
+                rank_gpus = [[] for _ in rank_cpus]
+            for rank, (gpu_ids, core_ids) in enumerate(zip(rank_gpus, rank_cpus)):
+                assignment.assign_resources_to_rank(idx * spec.ranks_per_node + rank, idx, gpu_ids, core_ids)
+            node.job_memory_mib[spec.job_id] = mem
+            if whole:
+                node.exclusive_job = spec.job_id
+        return assignment
+
     def _validate_resource_spec(self, spec: JobResourceSpec) -> None:
         """Validate resource specification against system capabilities."""
         # For single-node jobs, check GPU requirements
@@ -516,6 +599,9 @@ class ResourceManager:
         Ready pool — `assign_resources` remains the real fit authority, so this
         number is deliberately coarse (it ignores exact sub-node packing).
         """
+        if self.slurm_grant is not None:
+            return sum(node.exclusive_job is None and bool(node.available_core_ids)
+                       and node.available_memory_mib > 0 for node in self.nodes)
         capacity = 0
         for node in self.nodes:
             if not node.health_tracker.can_accept_jobs():
@@ -631,8 +717,9 @@ class ResourceManager:
         total_nodes = len(self.nodes)
         free_nodes = len([node for node in self.nodes if len(node.assigned_jobs) == 0])
         total_gpus = sum(node.total_gpus for node in self.nodes)
-        available_gpus = sum(len(node.available_gpu_ids) for node in self.nodes)
-        available_nodes = sum(1 for node in self.nodes if node.cpu_occupancy < 1.0)
+        available_gpus = sum(len(node.available_gpu_ids) for node in self.nodes if node.exclusive_job is None)
+        available_nodes = (self.free_node_capacity() if self.slurm_grant is not None else
+                           sum(1 for node in self.nodes if node.cpu_occupancy < 1.0))
         total_cpu_capacity = float(total_nodes)
         used_cpu_capacity = sum(node.cpu_occupancy for node in self.nodes)
         
@@ -777,6 +864,10 @@ class ResourceManager:
             job_succeeded: Whether the job succeeded or failed
             error_message: Error message if job failed
         """
+        # Slurm owns node health for the granted allocation.
+        if self.slurm_grant is not None:
+            self.free_resources(job_id)
+            return
         # Record job outcome for health tracking
         if job_succeeded:
             self.record_job_success(job_id)

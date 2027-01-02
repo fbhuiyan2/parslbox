@@ -135,12 +135,13 @@ def test_config_menu_orders_sites_and_maps_numbers_to_profiles(isolated):
     assert result.exit_code == 0, result.output
     system_menu = result.output.split("Available systems:", 1)[1].split("Select systems", 1)[0]
     names = re.findall(r"^\s*\d+\. ([\w-]+)", system_menu, re.M)
-    assert names[:14] == [
+    assert names[:16] == [
         "local", "aurora-gpu", "aurora-tile", "polaris", "sophia", "crux",
         "lcrc-swing", "lcrc-improv", "perlmutter-gpu", "perlmutter-cpu",
-        "perlmutter-gpu-srun", "kestrel-cpu", "kestrel-gpu", "pinnacles-cenvalarc",
+        "perlmutter-gpu-simple", "perlmutter-cpu-simple", "kestrel-cpu", "kestrel-cpu-simple",
+        "kestrel-gpu", "pinnacles-cenvalarc",
     ]
-    assert [name.split("-", 1)[0] for name in names[14:]] == [
+    assert [name.split("-", 1)[0] for name in names[16:]] == [
         "delta", "delta", "delta", "anvil", "anvil", "anvil", "bridges2", "bridges2",
         "bridges2", "expanse", "expanse", "midway3", "midway3",
     ]

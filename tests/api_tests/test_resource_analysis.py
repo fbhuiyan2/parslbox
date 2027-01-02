@@ -93,6 +93,17 @@ class TestCommandLines:
         seeded.command_lines("aurora-tile")
         assert seeded.list_jobs() == before
 
+    def test_slurm_preview_returns_memory_note_separately(self, seeded, tmp_path):
+        from parslbox.api import ParslBox
+
+        config = tmp_path / "slurm.yaml"
+        config.write_text("kestrel-cpu: {mpi: {backend: srun}}\n")
+        api = ParslBox(config_path=config, db_path=seeded.db_path)
+        result = api.command_lines("kestrel-cpu", job_ids=[3])
+        command = result["jobs"][0]["command"]
+        assert "--exact" in command and "--mem=" not in command
+        assert "step memory is calculated from the actual Slurm allocation" in result["notes"][0]
+
 
 def test_local_api_registers_and_sizes_metal_budget_jobs(pbx, tmp_path, monkeypatch):
     from parslbox.api import ValidationError

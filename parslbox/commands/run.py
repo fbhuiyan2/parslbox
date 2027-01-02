@@ -34,6 +34,7 @@ from parslbox.commands.helpers.schedule_helpers import (
     dispatch_dynamic,
     dispatch_static,
     drain_completions,
+    fail_unloadable_slurm_jobs,
     _ensure_app_loaded,
 )
 from parslbox.database.status_buffer import StatusBuffer
@@ -240,6 +241,29 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
     # Track Parsl loading state for signal handler (must be defined before use)
     parsl_loaded_flag = {'loaded': False}
 
+    # Read the same config/job launcher choices used by submission and previews.
+    try:
+        full_yaml_config = load_full_config(local_run.config_path) if local_run else load_full_config()
+    except FileNotFoundError:
+        full_yaml_config = {}
+        logger.warning("No config.yaml found, using default MPI settings")
+
+    grant = None
+    if not local_run:
+        from dataclasses import asdict
+        import json
+        from parslbox.resource_manager.slurm_steps import read_grant
+
+        try:
+            system_config = get_system_config(config_name)
+            if system_config.SCHEDULER == 'SLURM':
+                grant = read_grant()
+                logger.info('Slurm allocation: %s', grant)
+                (run_dir / 'slurm_grant.json').write_text(json.dumps(asdict(grant), indent=2) + '\n')
+        except (ValueError, OSError) as exc:
+            logger.error('%s', exc)
+            raise typer.Exit(1) from exc
+
     # Load Parsl configuration with dynamic worker count based on number of jobs
     try:
         if local_run:
@@ -249,6 +273,12 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
             local_run.provider = parsl_config.executors[0].provider
             local_run.checkpoint()
             local_run.dfk = parsl.load(parsl_config)
+        elif grant is not None:
+            from parslbox.resource_manager.slurm_steps import slurm_worker_config
+
+            scheduler = 'SLURM'
+            parsl_config = slurm_worker_config(system_config, grant, njobs, run_dir, retries)
+            parsl.load(parsl_config)
         else:
             parsl_config, scheduler = load_config(
                 name=config_name,
@@ -270,9 +300,10 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
     job_tracker = JobTracker(filtered_jobs, db_path)
 
     # Initialize Resource Manager with JobTracker
-    if not local_run:
-        system_config = get_system_config(config_name)
-    resource_manager = system_config.create_resource_manager(job_tracker)
+    if grant is not None:
+        resource_manager = system_config.create_resource_manager(job_tracker, slurm_grant=grant)
+    else:
+        resource_manager = system_config.create_resource_manager(job_tracker)
     logger.info(f"Initialized resource manager for {config_name}")
 
     # Initialize Status Buffer for batching database updates
@@ -321,18 +352,12 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         atexit.register(atexit_handler)
         logger.info("Registered cleanup handlers (status buffer flushes once per dispatch pass)")
 
-    # Pre-load full YAML config for MPI settings
-    try:
-        full_yaml_config = load_full_config(local_run.config_path) if local_run else load_full_config()
-    except FileNotFoundError:
-        full_yaml_config = {}
-        logger.warning("No config.yaml found, using default MPI settings")
-
     # Pre-load App Contexts and MPI configs
     unique_app_names = list(set(job['app'] for job in filtered_jobs))
     app_instances = {}
     app_configs = {}
     mpi_configs = {}
+    unloadable_jobs = []
 
     for app_name in (unique_app_names if not local_run else ()):
         try:
@@ -367,10 +392,14 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
 
         except Exception as e:
             logger.error(f"Failed to load app '{app_name}': {e}")
-            # Mark all jobs of this app type as failed
-            failed_job_ids = [job['job_id'] for job in filtered_jobs if job['app'] == app_name]
-            database.update_jobs(db_path, job_ids=failed_job_ids, status="Failed")
-            # Remove these jobs from processing
+            app_instances.pop(app_name, None)
+            app_configs.pop(app_name, None)
+            mpi_configs.pop(app_name, None)
+            failed_jobs = [job for job in filtered_jobs if job['app'] == app_name]
+            if grant is not None:
+                unloadable_jobs.extend(failed_jobs)
+            else:
+                database.update_jobs(db_path, job_ids=[job['job_id'] for job in failed_jobs], status="Failed")
             filtered_jobs = [job for job in filtered_jobs if job['app'] != app_name]
 
     # Build the scheduling context shared by the dispatch engine.
@@ -392,7 +421,10 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         shutdown_at=shutdown_at,
         full_yaml_config=full_yaml_config,
         local_run=local_run,
+        slurm_grant=grant,
     )
+    if unloadable_jobs:
+        fail_unloadable_slurm_jobs(unloadable_jobs, sched_ctx)
     if local_run:
         for app_name in unique_app_names:
             local_run.checkpoint()
@@ -525,6 +557,8 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         # Static-orphan reverting happens on the terminal path inside the helper.
         outcome = check_run_complete(sched_ctx, dynamic)
         if outcome == 'continue':
+            if sched_ctx.retiring_steps and not fut_to_item:
+                time.sleep(1)
             continue
         if outcome == 'break':
             logger.info("No active futures and no runnable work remaining — run complete.")
@@ -539,7 +573,10 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         # poll_interval cadence.
         if local_run:
             local_run.checkpoint()
-        drain_completions(sched_ctx, min(poll_interval, 0.25) if local_run else poll_interval)
+        # Step retirement can free capacity independently of a running future.
+        # Do not wait for another application to finish before polling Slurm.
+        wait = 0.25 if local_run else 1 if sched_ctx.retiring_steps else poll_interval
+        drain_completions(sched_ctx, wait)
 
     logger.info("All runnable jobs processed.")
 
@@ -549,24 +586,27 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         logger.info(f"Final flush: Updated status for {final_updated_count} jobs before cleanup")
 
     # Log final node health summary
-    try:
-        health_summary = resource_manager.get_node_health_summary()
-        system_health = health_summary['system_health']
+    if grant is not None:
+        logger.info('Node health is managed by Slurm.')
+    else:
+        try:
+            health_summary = resource_manager.get_node_health_summary()
+            system_health = health_summary['system_health']
 
-        logger.info(f"Final System Health Summary:")
-        logger.info(f"  Total nodes tracked: {system_health['total_tracked_nodes']}")
-        logger.info(f"  Healthy nodes: {system_health['healthy_nodes']}")
-        logger.info(f"  Suspected nodes: {system_health['suspected_nodes']}")
-        logger.info(f"  Quarantined nodes: {system_health['quarantined_nodes']}")
+            logger.info(f"Final System Health Summary:")
+            logger.info(f"  Total nodes tracked: {system_health['total_tracked_nodes']}")
+            logger.info(f"  Healthy nodes: {system_health['healthy_nodes']}")
+            logger.info(f"  Suspected nodes: {system_health['suspected_nodes']}")
+            logger.info(f"  Quarantined nodes: {system_health['quarantined_nodes']}")
 
-        if health_summary['quarantined_nodes']:
-            logger.warning(f"Quarantined nodes at end of run:")
-            for quarantined in health_summary['quarantined_nodes']:
-                logger.warning(f"  - {quarantined['node_id']} ({quarantined['hostname']}): "
-                              f"{quarantined['consecutive_failures']} failures, "
-                              f"last error: {quarantined['last_failure_error']}")
-    except Exception as e:
-        logger.error(f"Failed to generate final health summary: {e}")
+            if health_summary['quarantined_nodes']:
+                logger.warning(f"Quarantined nodes at end of run:")
+                for quarantined in health_summary['quarantined_nodes']:
+                    logger.warning(f"  - {quarantined['node_id']} ({quarantined['hostname']}): "
+                                  f"{quarantined['consecutive_failures']} failures, "
+                                  f"last error: {quarantined['last_failure_error']}")
+        except Exception as e:
+            logger.error(f"Failed to generate final health summary: {e}")
 
     # Cleanup
     if local_run:

@@ -344,33 +344,38 @@ def build_command_lines(jobs: List[dict], system_name: str,
     effective_cores = sys_config.CORES_PER_NODE - len(excluded)
 
     full_config = load_full_config(config_path)
+    from parslbox.apps.app_registry import get_app_class
+    from parslbox.resource_manager.slurm_steps import HostGrant, SlurmGrant, StepPlan
+    from parslbox.resource_manager.resource_manager import ResourceManager
+
     mpi_configs: Dict[str, Any] = {}
+    mpi_errors = {}
+    self_launching = set()
+    for app in dict.fromkeys(job['app'] for job in jobs):
+        # Preserve previews for app names not installed in this environment.
+        try:
+            if getattr(get_app_class(app, config_path), 'SELF_LAUNCHES_MPI', False):
+                self_launching.add(app)
+        except ValueError:
+            pass
+        try:
+            mpi_configs[app] = load_mpi_config(system_name=system_name, app_name=app,
+                                              system_config_class=sys_config, yaml_config=full_config)
+        except Exception as exc:
+            mpi_errors[app] = f"Error loading MPI config for app '{app}': {exc}"
     rows = []
+    missing_step_memory = False
 
     tmp_dir = tempfile.mkdtemp(prefix="pbx_cmdline_preview_")
     try:
         for job in jobs:
             job_spec = create_job_resource_spec(job)
             app_name = job['app']
-
-            if app_name not in mpi_configs:
-                try:
-                    mpi_configs[app_name] = load_mpi_config(
-                        system_name=system_name, app_name=app_name,
-                        system_config_class=sys_config, yaml_config=full_config,
-                    )
-                except Exception as e:
-                    mpi_configs[app_name] = None
-                    rows.append({"job_id": job['job_id'], "app": app_name,
-                                 "resources": None, "command": None,
-                                 "error": f"Error loading MPI config for app '{app_name}': {e}"})
-                    continue
-
-            mpi_cfg = mpi_configs[app_name]
+            mpi_cfg = mpi_configs.get(app_name)
             if mpi_cfg is None:
                 rows.append({"job_id": job['job_id'], "app": app_name,
                              "resources": None, "command": None,
-                             "error": f"MPI config unavailable for app '{app_name}'"})
+                             "error": mpi_errors[app_name]})
                 continue
 
             if job_spec.ngpus > 0:
@@ -380,11 +385,37 @@ def build_command_lines(jobs: List[dict], system_name: str,
             else:
                 res_str = f"{job_spec.num_nodes}N/CPU"
 
-            assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
-            builder = MPICommandBuilder(mpi_cfg, sys_config)
             try:
-                command, error = builder.build_command(assignment, job_spec,
-                                                       job_path=tmp_dir), None
+                slurm = sys_config.SCHEDULER == 'SLURM'
+                if slurm:
+                    app = full_config.get(app_name, {}).get(system_name, {})
+                    mem = (app or {}).get('slurm_step_memory_mib')
+                    if mem is not None and (type(mem) is not int or mem < 1):
+                        raise ValueError('slurm_step_memory_mib must be a positive integer')
+                    # Preview against an idle profile grant, not the live allocation.
+                    hosts = tuple(HostGrant(f'host-{i}', effective_cores, gpus_per_node, mem or 1)
+                                  for i in range(job_spec.num_nodes))
+                    manager = ResourceManager(sys_config, None, slurm_grant=SlurmGrant('0', hosts))
+                    assignment = manager.assign_resources(job, mem)
+                    assignment.memory_mib = mem  # Unknown until grant unless overridden.
+                if app_name in self_launching:
+                    command = '(App launches its own MPI; no external launcher)'
+                elif mpi_cfg.backend.value == 'srun':
+                    if not slurm:
+                        raise ValueError('The srun backend requires a Slurm allocation')
+                    plan = StepPlan.from_assignment(assignment, job_spec.ranks_per_node)
+                    command = plan.command(
+                        mpi_cfg, job.get('mpi_opts'),
+                        from_worker_step=getattr(sys_config, 'SLURM_DISTRIBUTED_WORKERS', False),
+                    )
+                    missing_step_memory |= plan.memory_mib is None
+                else:
+                    if not slurm:
+                        assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
+                    builder = MPICommandBuilder(mpi_cfg, sys_config)
+                    command = builder.build_command(assignment, job_spec, job_path=tmp_dir,
+                                                    require_hostlist=slurm)
+                error = None
             except Exception as e:
                 command, error = None, str(e)
 
@@ -393,4 +424,7 @@ def build_command_lines(jobs: List[dict], system_name: str,
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    return {"system": system_name, "jobs": rows}
+    preview = {"system": system_name, "jobs": rows}
+    if missing_step_memory:
+        preview["notes"] = ["Without an override, step memory is calculated from the actual Slurm allocation."]
+    return preview

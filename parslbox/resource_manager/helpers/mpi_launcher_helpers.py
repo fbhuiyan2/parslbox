@@ -444,23 +444,3 @@ def generate_mpich_gpu_wrapper(assignment: 'ResourceAssignment', system_config: 
     else:
         # Default to CUDA for 'cuda' or any other/unknown GPU types
         return mpich_cuda_gpu_wrapper(assignment, system_config, job_spec, job_path)
-
-
-def generate_srun_rankfile(assignment: 'ResourceAssignment', system_config: 'SystemConfig', job_spec: 'JobResourceSpec', job_path: str = None) -> str:
-    """
-    Generate rankfile for srun jobs.
-
-    Delegates to MPICH rankfile generation. Provided as a separate entry point
-    for srun-specific customization in the future.
-    """
-    return generate_mpich_rankfile(assignment, system_config, job_spec, job_path)
-
-
-def generate_srun_gpu_wrapper(assignment: 'ResourceAssignment', system_config: 'SystemConfig', job_spec: 'JobResourceSpec', job_path: str = None) -> str:
-    """
-    Generate GPU wrapper script for srun jobs.
-
-    Delegates to MPICH GPU wrapper generation. Provided as a separate entry point
-    for srun-specific customization in the future.
-    """
-    return generate_mpich_gpu_wrapper(assignment, system_config, job_spec, job_path)

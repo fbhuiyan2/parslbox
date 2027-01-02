@@ -130,6 +130,10 @@ Analysis options are long-form only:
 - `--req SYSTEM` estimates simultaneous and optimal node requirements on HPC systems. `--req local` reports calling-process capacity, per-backend GPU inventory, and individual resource compatibility. Local sizing is not proof that a job can run.
 - `--cmdline SYSTEM` previews an HPC MPI/srun command or a `local` launch command without running it. Both previews are read-only with respect to submission and the database.
 
+Slurm previews render each job independently against synthetic capacity from the selected profile, with placeholder hosts. They do not reproduce cross-job packing, runtime binding, or the actual Slurm grant.
+
+For an exact native `srun` step, the preview omits `--mem` when the app/system `slurm_step_memory_mib` override is unset because runtime derives the request from the actual grant. A positive integer override adds a numeric `--mem` value in MiB. The CLI prints a separate note when an exact-step preview has no override.
+
 Local sizing and previews detect the process invoking the command. CPU capacity is its visible logical CPU count. A local preview assumes an idle host, may not predict which GPU is free at actual dispatch, and does not reproduce environment-file or hook orchestration. See [hpc-systems.md](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/hpc-systems.md#local-profile) for runtime masks and platform-specific limits.
 
 ```bash
@@ -219,7 +223,21 @@ Submission behavior:
 - The selected database determines the submission route. A valid authoring marker pushes, submits through Globus Compute, and pulls. A valid HPC destination marker or no marker submits directly and needs scheduler access. An invalid destination marker refuses submission. A valid destination marker takes precedence over a stray authoring marker and reports a warning. See [submission routing](remote-workflow.md#submitting-from-an-hpc-login-node).
 - `--push-dirs` sends matching authoring-project directories through Globus Transfer before remote submission. It uses `checksum` sync behavior; use `pbx remote push --with-dirs --sync-level ...` first when another sync level is needed.
 
-Submission requires a top-level `<config_name>` system block; a missing block raises `ValidationError` before scheduler submission. After successful direct submission, pbx prints each matched app's resolved executable and environment state and warns when `pbx_python_env_setup` has no activation command. A missing app block or app-specific `<config_name>` entry does not refuse submission; the summary reports `no_app_block` or `no_system_entry` and can leave the executable empty. Globus authoring submission instead advises checking app executables and environment blocks in the HPC `config.yaml`. A `pbx qdel` or `pbx scancel` command is included for cancellation.
+For Slurm, a single batch can mix exact native `srun` steps, OpenMPI `mpirun`, MPICH `mpiexec`, and self-launching apps. PBX resolves launchers per job. Self-launching apps choose their own launch behavior, and the system/app configuration supplies the backend for prefix consumers. No special `pbx sbatch` submission argument is required.
+
+### Slurm memory directives
+
+For routine Slurm submissions, add `#SBATCH --mem=64G` to the selected system's existing YAML `sched_opts` block using `sched_opts: |`. Retain the other system keys and directives. For one submission, append `--sched-opts '#SBATCH --mem=64G'`, or substitute another eligible value. See [config-file.md](config-file.md#slurm-batch-memory-and-native-srun-steps) for the conventional YAML example.
+
+Custom Slurm templates and profile defaults from `get_default_sched_opts()` can also supply directives. Generated configs may include profile defaults, and empty or absent YAML `sched_opts` uses the selected profile fallback. For the same directive, precedence is `CLI/API > selected system YAML sched_opts or profile fallback > template`. If the final batch script has no memory directive, Slurm chooses site or partition defaults. PBX has no built-in universal 32 or 64 GiB default. The getting-started guides request 32 GiB explicitly as an example.
+
+For every Slurm batch, `ResourceManager` reads actual per-host CPU, GPU, and memory grants, regardless of launch backend, rather than guessing from `DRAM_PER_NODE`. Slurm must report enough memory for admission, and an explicit batch `--mem` is unnecessary when the site default is usable and reported. Batch `--mem` is per node, not an app-step limit.
+
+The shared allocator tracks a fractional memory budget for every Slurm job. The default applies the larger of the reserved CPU and GPU fractions to usable per-host RAM. `<app>.<system>.slurm_step_memory_mib` optionally replaces that budget with a positive integer in MiB per node. Only the exact `srun` renderer passes the budget in a Slurm step `--mem` request. For self-launching apps and OpenMPI or MPICH prefix consumers, the tracked budget is not a hard launcher limit.
+
+Submission requires a top-level `<config_name>` system block. A missing top-level block raises `ValidationError` before scheduler submission.
+
+After successful direct submission, pbx prints each matched app's resolved executable and environment state and warns when `pbx_python_env_setup` has no activation command. A missing app block or app-specific `<config_name>` entry does not prevent submission, but execution can fail. The summary reports `no_app_block` or `no_system_entry` and can leave the executable empty. It reports configuration state rather than providing a live execution check. Globus authoring submission instead advises checking app executables and environment blocks in the HPC `config.yaml`. A `pbx qdel` or `pbx scancel` command is included for cancellation.
 
 ```bash
 pbx qsub -c sophia -N myrun -q gpu --select 2 -T 90 -A myproject -a lammps-kk -t production

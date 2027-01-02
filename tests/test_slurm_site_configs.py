@@ -23,7 +23,7 @@ from parslbox.utils.config_generator import ConfigGenerator
 
 # name -> (cores per node, GPUs per node)
 SITE_CONFIGS = {
-    "kestrel-cpu": (104, 0),
+    "kestrel-cpu-simple": (104, 0),
     "kestrel-gpu": (128, 4),
     "delta-cpu": (128, 0),
     "delta-gpu": (64, 4),
@@ -177,15 +177,15 @@ class TestGpuConfigs:
     @pytest.mark.parametrize("name", [n for n in GPU_SITES if SITE_CONFIGS[n][1] == 4])
     @pytest.mark.parametrize("nodes", ["1", "2", "3"])
     @pytest.mark.parametrize("max_workers", [None, 3, 100])
-    def test_whole_nodes_match_what_perlmutter_gpu_computes(self, name, nodes, max_workers, tmp_path):
+    def test_whole_nodes_match_batch_local_perlmutter_gpu(self, name, nodes, max_workers, tmp_path):
         # The real cross-check: on whole nodes of a 4-GPU system the worker
         # and core split must equal perlmutter-gpu's, which is proven in use.
         env = {"SLURM_JOB_NUM_NODES": nodes}
         with patch.dict("os.environ", env), patch("subprocess.run", return_value=_nvidia_smi(4)):
             ours = get_system_config(name).get_config(tmp_path, max_workers=max_workers).executors[0]
-            ref = get_system_config("perlmutter-gpu").get_config(tmp_path, max_workers=max_workers).executors[0]
+            ref = get_system_config("perlmutter-gpu-simple").get_config(tmp_path, max_workers=max_workers).executors[0]
         assert ours.max_workers_per_node == ref.max_workers_per_node
-        # perlmutter-gpu spreads 128 cores over its workers; ours spreads our own
+        # perlmutter-gpu-simple spreads 128 cores over its workers; ours spreads our own
         cfg = get_system_config(name)
         assert ours.cores_per_worker == cfg.CORES_PER_NODE / ours.max_workers_per_node
 

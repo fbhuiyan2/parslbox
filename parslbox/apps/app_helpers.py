@@ -105,17 +105,9 @@ def threads_per_rank(system_config, total_gpus: int, mpi_commands: dict) -> int:
 
 def gpus_visible_per_rank(mpi_prefix: str, total_gpus: int, gpus_per_node: int,
                           mpi_commands: dict) -> int:
-    """GPUs one rank can see, read from the GPU binding in the MPI prefix.
-
-    Same rule `lammps-kk` uses for `-k on g N`: one for srun `map_gpu` or a
-    per-rank wrapper script, the per-rank share for `mask_gpu`, and every GPU
-    on the node when nothing isolates them.
-    """
-    if total_gpus > 0 and ("map_gpu" in mpi_prefix
-                           or (".sh" in mpi_prefix and "wrapper" in mpi_prefix)):
+    """GPU count from the Slurm step, MPI wrapper, or unmasked node."""
+    if "PBX_SLURM_GPUS_PER_RANK" in mpi_commands:
+        return mpi_commands["PBX_SLURM_GPUS_PER_RANK"]
+    if total_gpus > 0 and ".sh" in mpi_prefix and "wrapper" in mpi_prefix:
         return 1
-    if total_gpus > 0 and "mask_gpu" in mpi_prefix:
-        rpn = mpi_commands.get("PBX_RANKS_PER_NODE")
-        if rpn:
-            return max(1, min(total_gpus, gpus_per_node) // int(rpn))
     return min(total_gpus, gpus_per_node)

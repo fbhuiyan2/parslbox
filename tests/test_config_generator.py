@@ -193,6 +193,15 @@ class TestConfigGenerator:
         assert "# use_gpu_wrapper: false" in formatted
         assert "# cpu_bind_method: none" in formatted
     
+    def test_format_native_slurm_mpi_config_has_no_legacy_launch_options(self):
+        generator = ConfigGenerator(["kestrel-cpu"], ["python"])
+        formatted = generator._format_mpi_config({"backend": "srun", "cpu_bind_method": "cores",
+                                                  "use_hostlist": True})
+        assert "backend: srun" in formatted
+        assert "--mpi=pmi2" in formatted
+        for option in ("cpu_bind_method", "use_hostlist", "use_gpu_wrapper", "disable", "slurm_steps"):
+            assert option not in formatted
+
     def test_format_mpi_config_full(self):
         """Test MPI config formatting with all options."""
         generator = ConfigGenerator(["polaris"], ["python"])
@@ -264,6 +273,13 @@ class TestConfigGenerator:
         assert "polaris:" in apps
         assert 'executable_path: "/path/to/your/lammps-kk/executable/on/polaris"' in apps
         assert "environment_setup:" in apps
+
+    def test_generate_apps_uses_backend_specific_mpi_examples(self):
+        generator = ConfigGenerator(["kestrel-cpu", "polaris"], ["python"])
+        native, mpich = generator._generate_apps().split("\npython:\n", 1)[1].split("\n  polaris:\n", 1)
+        assert '--mpi=pmi2' in native
+        assert 'cpu_bind_method: rankfile' not in native
+        assert 'cpu_bind_method: rankfile' in mpich
 
     def test_generate_apps_multiple_systems(self):
         """Test app configuration for multiple systems."""

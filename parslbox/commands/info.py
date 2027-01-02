@@ -357,3 +357,5 @@ def _print_cmdline(jobs: list, system_name: str):
     note = "each job on an idle workstation" if system_name == "local" else "hostnames are placeholders"
     console.print(f"[bold]Command line preview for {system_name}[/bold] ({note}):")
     console.print(table)
+    for preview_note in preview.get("notes", []):
+        console.print(preview_note)

@@ -274,6 +274,15 @@ class TestReqAndCmdline:
         assert "NameError" not in r.output
         assert "Command line preview" in r.output
 
+    def test_slurm_preview_prints_memory_note_outside_command(self, db_with_jobs, tmp_path):
+        config = tmp_path / "slurm.yaml"
+        config.write_text("kestrel-cpu: {mpi: {backend: srun}}\n")
+        with patch("parslbox.utils.path_utils.PBX_CONFIG_FILE", config):
+            r = run_info(db_with_jobs, "2", "--cmdline", "kestrel-cpu")
+        assert r.exit_code == 0, r.output
+        assert "--exact" in r.output and "--mem=" not in r.output
+        assert "step memory is calculated from the actual Slurm allocation" in r.output.splitlines()[-1]
+
 
 class TestRangesAreBoundedByTheDatabase:
     """`info` was rewired to `resolve_job_ids`. Without an end-to-end test

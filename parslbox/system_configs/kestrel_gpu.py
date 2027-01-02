@@ -29,10 +29,8 @@ class KestrelGpuConfig(SystemConfig):
     - GPU-to-CPU affinity is not given in the docs, so none is configured.
     - 8 further nodes have 2x A40 + Sapphire Rapids; not covered here.
 
-    Status: written from the site documentation; not yet run on the system.
-    Defaults are meant to be runnable, then tweaked via config.yaml / --sched-opts.
-    Sub-node allocation: see the 'SLURM sub-node allocations' caveat in
-    resource_manager/README.md before relying on it.
+    Check the site limits before using a fractional batch grant. See the
+    resource-manager reference for the difference between a job step and a grant.
     """
 
     SYSTEM_NAME = 'kestrel-gpu'

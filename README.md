@@ -180,7 +180,7 @@ See [`docs/apps.md`](docs/apps.md) for input requirements, success checks, app-s
 
 ## Supported systems
 
-ParslBox ships 26 HPC system configs. Frequently used examples include:
+ParslBox ships 28 HPC system configs. Frequently used examples include:
 
 | System | Scheduler | GPUs/Node | GPU Type | Cores/Node | MPI Backend |
 |---|---|---:|---|---:|---|
@@ -192,7 +192,7 @@ ParslBox ships 26 HPC system configs. Frequently used examples include:
 | **kestrel-gpu** | SLURM | 4 | NVIDIA H100 | 128 | srun |
 | **kestrel-cpu** | SLURM | 0 | CPU-only | 104 | srun |
 
-See [`docs/hpc-systems.md`](docs/hpc-systems.md) for the full HPC list, untested-config caveats, and the steps for adding a system. Launcher variants such as `perlmutter-gpu-srun` and `aurora-tile` use different Parsl manager placement. Their config classes, not a universal scaling guarantee, define that behavior.
+See [`docs/hpc-systems.md`](docs/hpc-systems.md) for the full HPC list and validation status. `kestrel-cpu`, `perlmutter-cpu`, and `perlmutter-gpu` distribute Parsl workers across the allocation; their `-simple` variants keep workers on the batch node.
 
 ## Programmatic API (Python)
 

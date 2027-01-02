@@ -17,7 +17,7 @@ ParslBox ships eight built-in apps and loads custom apps from `config.yaml`.
 
 ## App-specific behavior
 
-**ORCA** manages parallelism through its bundled OpenMPI. pbx does not wrap it in `mpirun`. It writes a `.nodes` file and passes `--host` to ORCA. Set `%pal nprocs N end` in the input and put ORCA's directory first on `PATH` so its bundled MPI is selected. Most `mpi:` settings do not affect this launch path. `use_short_hostnames` controls the hostnames written to the nodes file and host argument.
+**ORCA** manages parallelism through its bundled OpenMPI and sets `SELF_LAUNCHES_MPI = True` on `OrcaApp`. pbx does not wrap it in `mpirun` or another ParslBox MPI prefix. It writes a `.nodes` file and passes `--host` to ORCA. Set `%pal nprocs N end` in the input and put ORCA's directory first on `PATH` so its bundled MPI is selected. Most `mpi:` settings do not affect this launch path. `use_short_hostnames` controls the hostnames written to the nodes file and host argument.
 
 **Python and Julia** launch through `mpiexec` or `srun` with one rank per node by default. The scripts remain constrained to their assigned nodes whether or not they use `mpi4py` or `MPI.jl`. Both apps export `PBX_MPI_PREFIX` for scripts that launch nested MPI subprocesses.
 
@@ -25,7 +25,7 @@ ParslBox ships eight built-in apps and loads custom apps from `config.yaml`.
 
 **LAMMPS (Kokkos)** uses identifier `lammps-kk`. The default is one rank per GPU. `--ranks-per-node/-rpn` overrides that ratio. Kokkos binds one GPU per MPI rank, and `-k on g N` expresses GPUs per node rather than additional devices per rank. Use one rank per GPU to drive every assigned GPU. Sharing and multi-GPU block assignments do not give a rank multiple Kokkos devices. pbx warns when ranks outnumber GPUs and when GPU blocks are uneven. `ranks_per_node` is capped by usable cores at `pbx add`; `pbx update` does not repeat that cap.
 
-**LAMMPS (plain)** uses identifier `lammps` and runs without Kokkos. CPU jobs run `lmp -in <input>`. GPU jobs use the GPU package with `lmp -sf gpu -pk gpu N -in <input>`. In `-pk gpu N`, `N` is the number of GPUs visible per rank, computed by `gpus_visible_per_rank`: one for srun `map_gpu` or a per-rank wrapper, the per-rank share for `mask_gpu`, or every GPU on the node when nothing isolates them. The GPU package requires a LAMMPS build with that package.
+**LAMMPS (plain)** uses identifier `lammps` and runs without Kokkos. CPU jobs run `lmp -in <input>`. GPU jobs use the GPU package with `lmp -sf gpu -pk gpu N -in <input>`. In `-pk gpu N`, `N` is the number of GPUs visible per rank, taken from the Slurm step or workstation launcher, or calculated from the MPI wrapper and node resources for other backends. The GPU package requires a LAMMPS build with that package.
 
 On a GPU system, omitting `--nocc` can assign all GPUs even when `--ngpus 0` is given. Set `--nocc 1.0` for a CPU-only job. `OMP_NUM_THREADS=1` is applied after `environment_setup`, so setting it there has no effect. Restart is not implemented. Success requires `log.lammps`, so moving the log with an input `log` command causes `Failed`. Execution errors are ignored when the success marker is present.
 
@@ -128,6 +128,9 @@ Optional overrides include:
 | `restart(job_dict)` | Handle a `Restart` job. See the contract below. |
 | `min_remaining_walltime(job_dict) -> int` | Set a remaining-walltime floor for dispatch in seconds. Default `0` disables the gate. |
 | `RUN_HOOKS_ON_COMPUTE: bool` | Run `preprocess` and `postprocess` on the assigned compute node instead of in the head-node orchestrator. Default `False`. Does not change `restart()`. |
+| `SELF_LAUNCHES_MPI: bool` | Optional for built-in or custom apps that launch their own ranks and need no ParslBox MPI prefix. Default `False` leaves existing prefix consumers unchanged. |
+
+A self-launching app still receives its resource assignment and must launch within it. The capability adds no YAML key and requires no submission API change.
 
 A `restart()` result may patch only `in_file`, `env_file`, and `tag`. Other non-resource keys are logged and dropped. Resource fields (`ngpus`, `num_nodes`, `node_occupancy`, `ranks_per_node`, `mpi_opts`) are forbidden because resources are assigned before the hook runs and mark the job `Failed`. Returning `None` or `{}` re-runs unchanged. The base implementation raises `NotImplementedError`, which also marks the job `Failed`. `preprocess()` runs after either a successful patched or unmodified restart.
 

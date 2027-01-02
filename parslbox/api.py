@@ -602,7 +602,8 @@ class ParslBox:
         The MPI/srun line each job would be launched with on `system`.
 
         Nothing runs. HPC previews use placeholder hostnames and temporary
-        rankfiles. Local previews assume an idle workstation.
+        rankfiles. Slurm previews size each job independently against profile
+        capacity, not a live grant. Local previews assume an idle workstation.
 
         Args:
             system: Target system, e.g. 'aurora-tile', 'polaris'.
@@ -610,7 +611,9 @@ class ParslBox:
 
         Returns:
             Dict with 'system' and 'jobs', one entry per job holding
-            'job_id', 'app', 'resources', 'command' and 'error'.
+            'job_id', 'app', 'resources', 'command' and 'error'. Optional 'notes'
+            explain caveats such as omitted exact-step memory when no override
+            is configured.
 
         Raises:
             ValidationError: `system` is not a configured system.
@@ -760,6 +763,8 @@ class ParslBox:
     ) -> Dict[str, Any]:
         """
         Generate and submit a SLURM job script.
+
+        One batch can mix jobs that use different launchers.
 
         Args:
             config: System configuration name

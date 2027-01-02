@@ -18,8 +18,6 @@ from parslbox.resource_manager.helpers.mpi_launcher_helpers import (
     generate_mpich_rankfile,
     generate_openmpi_gpu_wrapper,
     generate_mpich_gpu_wrapper,
-    generate_srun_gpu_wrapper,
-    generate_srun_rankfile,
     mpich_cuda_gpu_wrapper,
     mpich_intel_gpu_wrapper,
     openmpi_cuda_gpu_wrapper,
@@ -656,76 +654,6 @@ class TestSLURMWrapperSupport:
         assert "OMPI_COMM_WORLD_LOCAL_RANK" in content
         assert "PMI_RANK" in content
         assert "OMPI_COMM_WORLD_RANK" in content
-
-        os.unlink(wrapper_path)
-
-
-class TestSrunWrapperFunctions:
-    """Test srun-specific wrapper and rankfile functions."""
-
-    def setup_method(self):
-        """Set up test fixtures."""
-        self.polaris_config = PolarisConfig()
-        self.aurora_tile_config = AuroraTileConfig()
-
-    def create_test_assignment(self):
-        """Create a simple test assignment."""
-        assignment = ResourceAssignment(
-            job_id=88888,
-            node_ids=["node-0"],
-            hostnames=["test-node"],
-            node_occupancy=1.0
-        )
-        assignment.assign_resources_to_rank(
-            rank=0, node_idx=0, gpu_ids=[0], cpu_ids=[0, 1, 2, 3]
-        )
-        return assignment
-
-    def test_srun_gpu_wrapper_delegates_to_mpich(self):
-        """Test that generate_srun_gpu_wrapper produces the same output as generate_mpich_gpu_wrapper."""
-        assignment = self.create_test_assignment()
-        job_spec = JobResourceSpec(job_id=88888, ngpus=1, num_nodes=1)
-
-        srun_wrapper = generate_srun_gpu_wrapper(assignment, self.polaris_config, job_spec)
-        assert os.path.exists(srun_wrapper)
-
-        with open(srun_wrapper, 'r') as f:
-            content = f.read()
-
-        # Should contain GPU assignment content (same as mpich wrapper)
-        assert "CUDA_VISIBLE_DEVICES" in content or "ZE_AFFINITY_MASK" in content
-        assert "exec \"$@\"" in content
-
-        os.unlink(srun_wrapper)
-
-    def test_srun_rankfile_delegates_to_mpich(self):
-        """Test that generate_srun_rankfile produces the same output as generate_mpich_rankfile."""
-        assignment = self.create_test_assignment()
-        job_spec = JobResourceSpec(job_id=88888, ngpus=1, num_nodes=1)
-
-        srun_rankfile = generate_srun_rankfile(assignment, self.polaris_config, job_spec)
-        assert os.path.exists(srun_rankfile)
-
-        with open(srun_rankfile, 'r') as f:
-            content = f.read()
-
-        # Should contain rankfile content (same as mpich rankfile)
-        assert "0 0 0,1,2,3" in content
-
-        os.unlink(srun_rankfile)
-
-    def test_srun_gpu_wrapper_intel(self):
-        """Test srun GPU wrapper with Intel GPU system."""
-        assignment = self.create_test_assignment()
-        job_spec = JobResourceSpec(job_id=88888, ngpus=1, num_nodes=1)
-
-        wrapper_path = generate_srun_gpu_wrapper(assignment, self.aurora_tile_config, job_spec)
-
-        with open(wrapper_path, 'r') as f:
-            content = f.read()
-
-        assert "ZE_AFFINITY_MASK" in content
-        assert "Intel GPU assignment wrapper" in content
 
         os.unlink(wrapper_path)
 

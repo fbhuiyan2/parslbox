@@ -24,6 +24,9 @@ class AppBase(ABC):
     INPUT_REQUIRED: bool
     DFLT_INPUT: str | None
 
+    # True for apps that consume the assignment and launch their own ranks.
+    SELF_LAUNCHES_MPI: bool = False
+
     # When True, preprocess() and postprocess() are dispatched on the assigned
     # compute node via a subprocess wrapped with the resource launcher, instead
     # of running in-process in the pbx run orchestrator on the head node.
@@ -258,6 +261,8 @@ class AppBase(ABC):
             env_exports_frm_rsrc_mgr = shell_exports(env_vars)
             job_path = shlex.quote(job_path) + ' || exit 1'
         else:
+            if 'PBX_SLURM_CPUS_PER_RANK' in mpi_commands:
+                job_path = shlex.quote(job_path) + ' || exit 1'
             env_exports_frm_rsrc_mgr = self._format_env_vars(env_vars)
 
         command = self._render_command(config_name, app_config, mpi_commands, in_file, total_gpus, mpi_opts_str)

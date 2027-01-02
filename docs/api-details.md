@@ -168,7 +168,9 @@ count = pbx.remove_all_jobs()
 
 For `system="local"`, the result also contains `local_hardware`, `fits`, and `incompatible`. The inventory reports each GPU backend separately. Local sizing checks individual resource compatibility rather than HPC node packing and is not proof that a job can run. Capacity reflects the process calling the method. MCP `get_resource_requirements` measures the MCP server process, not the client. CPU capacity is the visible logical CPU count. Sizing does not assign devices. See [hpc-systems.md](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/hpc-systems.md#local-profile) for probes and platform-specific limits.
 
-`command_lines(system, job_ids=None)` implements `pbx info --cmdline` and MCP `get_command_lines` for HPC and `local` systems. It returns `system` and a `jobs` list whose rows contain `job_id`, `app`, `resources`, `command`, and `error`. It previews every supplied job, regardless of status. HPC hostnames are placeholders. Temporary HPC rankfiles and wrappers are removed before return, so their paths are not durable artifacts.
+`command_lines(system, job_ids=None)` uses the same preview builder as `pbx info --cmdline` and MCP `get_command_lines` for HPC and `local` systems. It returns the `system` and `jobs` structure, with each `jobs` row containing `job_id`, `app`, `resources`, `command`, and `error`. It previews every supplied job, regardless of status. The optional top-level `notes` key contains a list of strings and appears only for relevant Slurm previews. HPC hostnames are placeholders. Temporary HPC rankfiles and wrappers are removed before return, so their paths are not durable artifacts.
+
+Slurm previews render each job independently against synthetic profile capacity. They do not reproduce cross-job packing, runtime binding, or the actual Slurm grant. An exact native `srun` preview omits `--mem` when `<app>.<system>.slurm_step_memory_mib` is unset because runtime derives the request from the actual grant. A positive integer override adds a numeric `--mem` value in MiB. Without an override, `notes` contains a separate step-memory note.
 
 Local previews build a command and runtime mask for an idle host. They can fail to predict which GPU is free at actual dispatch and do not reproduce environment-file or hook orchestration. MCP local previews measure and render on the server host. Neither analysis method submits work or changes the database. An unknown system raises `ValidationError`.
 
@@ -195,13 +197,17 @@ result = pbx.qsub(
 
 Python callers pass lists for `apps` and `tags`. The CLI accepts comma-separated strings. PBS `select` accepts a select specification. SLURM `select` is a node count and `queue` is a partition. Walltime defaults to minutes and accepts `h` and `d` suffixes.
 
+For Slurm, one `sbatch()` batch can mix exact native `srun` steps, OpenMPI `mpirun`, MPICH `mpiexec`, and self-launching apps. PBX resolves launchers per job. Self-launching apps choose their own launch behavior, and the system/app configuration supplies the backend for prefix consumers. No special `sbatch()` submission argument is required.
+
 Each `sched_opts` item is a complete directive line, including `#PBS` or `#SBATCH`. Matching template keys are overridden and new directives are appended.
 
 Before submission, every literal tag or glob must match at least one tag in the selected database. After expansion, at least one matching `Ready` or `Restart` job must remain after the app and tag filters. Either failure raises `ValidationError` before scheduler submission. Dynamic runs use the resolved literal tags and do not expand the original glob again.
 
 A successful result includes `success=True`, `job_id`, `rundir`, `submit_file`, `matched_jobs`, `resolved_tags`, `app_summary`, and `env_setup_summary`. It also includes `pbs_job_id` or `slurm_job_id`. `respawn_template_file` is present and is `None` when respawn is unset.
 
-`app_summary` reports each matched app's executable and environment state. A missing top-level `<config_name>` system block raises `ValidationError` before scheduler submission. A missing app block or a missing app-specific `<config_name>` entry does not refuse submission; `app_summary` reports `no_app_block` or `no_system_entry`, respectively, and can leave the executable empty. Inspect this summary before relying on the batch.
+`app_summary` reports each matched app's executable and environment state. A missing top-level `<config_name>` system block raises `ValidationError` before scheduler submission.
+
+A missing app block or app-specific `<config_name>` entry does not prevent submission, but execution can fail. In those cases, `app_summary` reports `no_app_block` or `no_system_entry`, respectively, and can leave the executable empty. Inspect this configuration summary before relying on the batch; it is not a live execution check.
 
 A scheduler returning non-zero produces a result with `success=False` and an `error` field. Validation failures raise `ValidationError`. A missing scheduler executable is also reported as `ValidationError` with a command-not-found message.
 
