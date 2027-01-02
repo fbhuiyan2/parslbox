@@ -65,6 +65,7 @@ class SchedulerContext:
     local_run: object = None
     local_launch: object = None
     slurm_steps: object = None
+    deferred_launcher_apps: set[str] = field(default_factory=set)
 
     def remaining_walltime(self) -> float:
         return float("inf") if self.shutdown_at is None else self.shutdown_at - time.time()
@@ -110,18 +111,28 @@ def _ensure_app_loaded(app_name: str, ctx: SchedulerContext) -> bool:
             ctx.app_instances[app_name] = instance
             return True
 
-        ctx.app_instances[app_name] = get_app_instance(app_name)
-        ctx.app_configs[app_name] = load_app_config(
+        instance = get_app_instance(app_name)
+        config = load_app_config(
             app_name=app_name, system_name=ctx.config_name
         )
-        ctx.mpi_configs[app_name] = load_mpi_config(
+        mpi = load_mpi_config(
             system_name=ctx.config_name,
             app_name=app_name,
             system_config_class=ctx.system_config,
             yaml_config=ctx.full_yaml_config,
         )
-        if ctx.slurm_steps and (ctx.mpi_configs[app_name].backend.value != 'srun' or app_name == 'orca'):
-            raise ValueError('Managed Slurm cannot mix native srun with mpirun/mpiexec')
+        from parslbox.resource_manager.slurm_steps import native_slurm_app, select_step_settings
+
+        incompatible = (not native_slurm_app(app_name, mpi) if ctx.slurm_steps else
+                        getattr(ctx.system_config, 'MANAGED_SLURM_DEFAULT', False) and
+                        select_step_settings(ctx.system_config, ctx.full_yaml_config, {app_name: mpi}) is not None)
+        if incompatible:
+            ctx.deferred_launcher_apps.add(app_name)
+            logger.warning('Leaving %s jobs queued: launcher does not match this batch. Submit separately.', app_name)
+            return False
+        ctx.app_instances[app_name] = instance
+        ctx.app_configs[app_name] = config
+        ctx.mpi_configs[app_name] = mpi
         logger.info(f"Loaded app context for dynamically discovered app '{app_name}'")
         return True
     except Exception as e:
@@ -171,7 +182,10 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
                 hook_options = {'local_run': ctx.local_run, 'local_environment_setup': app_config.get('environment_setup')}
         elif ctx.slurm_steps:
             mpi = ctx.mpi_configs[app_name]
-            prefix = assignment.command(ctx.slurm_steps, mpi, job.get('mpi_opts'))
+            prefix = assignment.command(
+                ctx.slurm_steps, mpi, job.get('mpi_opts'),
+                from_worker_step=getattr(ctx.system_config, 'MANAGED_SLURM_DISTRIBUTED_WORKERS', False),
+            )
             mpi_commands = {
                 'PBX_MPI_PREFIX': prefix, 'PBX_SRUN_PREFIX': prefix,
                 'PBX_MPI_BACKEND': 'srun', 'PBX_MPI_ENV_SETUP': mpi.env_setup or '',
@@ -371,8 +385,11 @@ def dispatch_dynamic(
         for job in candidates:
             if job['job_id'] in ctx.fut_to_item:
                 continue
+            if job['app'] in ctx.deferred_launcher_apps:
+                continue
             if not _ensure_app_loaded(job['app'], ctx):
-                _fail_job(job['job_id'], ctx)
+                if job['app'] not in ctx.deferred_launcher_apps:
+                    _fail_job(job['job_id'], ctx)
                 continue
             if not ctx.job_tracker.parents_satisfied(job):
                 continue

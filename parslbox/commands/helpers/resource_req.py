@@ -344,11 +344,21 @@ def build_command_lines(jobs: List[dict], system_name: str,
     effective_cores = sys_config.CORES_PER_NODE - len(excluded)
 
     full_config = load_full_config(config_path)
-    from parslbox.resource_manager.slurm_steps import StepPlan, StepSettings, StepShape
+    from parslbox.resource_manager.slurm_steps import StepPlan, StepShape, select_step_settings
 
-    managed = (StepSettings.from_config(full_config.get(system_name, {}))
-               if sys_config.SCHEDULER == 'SLURM' else None)
     mpi_configs: Dict[str, Any] = {}
+    mpi_errors = {}
+    for app in dict.fromkeys(job['app'] for job in jobs):
+        try:
+            mpi_configs[app] = load_mpi_config(system_name=system_name, app_name=app,
+                                              system_config_class=sys_config, yaml_config=full_config)
+        except Exception as exc:
+            mpi_errors[app] = f"Error loading MPI config for app '{app}': {exc}"
+    try:
+        managed = select_step_settings(sys_config, full_config, mpi_configs)
+        selection_error = None
+    except ValueError as exc:
+        managed, selection_error = None, str(exc)
     rows = []
 
     tmp_dir = tempfile.mkdtemp(prefix="pbx_cmdline_preview_")
@@ -356,25 +366,11 @@ def build_command_lines(jobs: List[dict], system_name: str,
         for job in jobs:
             job_spec = create_job_resource_spec(job)
             app_name = job['app']
-
-            if app_name not in mpi_configs:
-                try:
-                    mpi_configs[app_name] = load_mpi_config(
-                        system_name=system_name, app_name=app_name,
-                        system_config_class=sys_config, yaml_config=full_config,
-                    )
-                except Exception as e:
-                    mpi_configs[app_name] = None
-                    rows.append({"job_id": job['job_id'], "app": app_name,
-                                 "resources": None, "command": None,
-                                 "error": f"Error loading MPI config for app '{app_name}': {e}"})
-                    continue
-
-            mpi_cfg = mpi_configs[app_name]
+            mpi_cfg = mpi_configs.get(app_name)
             if mpi_cfg is None:
                 rows.append({"job_id": job['job_id'], "app": app_name,
                              "resources": None, "command": None,
-                             "error": f"MPI config unavailable for app '{app_name}'"})
+                             "error": mpi_errors[app_name]})
                 continue
 
             if job_spec.ngpus > 0:
@@ -385,16 +381,17 @@ def build_command_lines(jobs: List[dict], system_name: str,
                 res_str = f"{job_spec.num_nodes}N/CPU"
 
             try:
+                if selection_error:
+                    raise ValueError(selection_error)
                 if managed:
-                    if app_name == 'orca':
-                        raise ValueError('ORCA manages its own MPI; use the legacy path')
-                    if system_name == 'perlmutter-gpu-srun':
-                        raise ValueError('Managed Slurm requires a batch-local Parsl manager')
                     shape = StepShape.from_job(job_spec, sys_config)
                     app = full_config.get(app_name, {}).get(system_name, {})
                     mem = app.get('slurm_step_memory_mib', managed.step_memory_mib)
                     plan = StepPlan(shape, tuple(f'host-{i}' for i in range(shape.nodes)), mem, 'pbx-preview')
-                    command = plan.command(managed, mpi_cfg, job.get('mpi_opts'))
+                    command = plan.command(
+                        managed, mpi_cfg, job.get('mpi_opts'),
+                        from_worker_step=getattr(sys_config, 'MANAGED_SLURM_DISTRIBUTED_WORKERS', False),
+                    )
                 else:
                     assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
                     builder = MPICommandBuilder(mpi_cfg, sys_config)

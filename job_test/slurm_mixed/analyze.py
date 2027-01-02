@@ -1,5 +1,6 @@
 """Analyze a mixed campaign, as the last ParslBox job or after batch exit."""
 
+import ast
 import itertools
 import json
 import math
@@ -164,6 +165,69 @@ def first_actionable(root, plan, jobs):
     return None
 
 
+def memory_mib(value):
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)([KMGT]?)', value)
+    if not match:
+        return None
+    return float(match[1]) * {'K': 1 / 1024, '': 1, 'M': 1, 'G': 1024, 'T': 1024**2}[match[2]]
+
+
+def distributed_report(root, batch, grant_hosts, jobs):
+    report = {'managers': [], 'full_node_checks': {}}
+    errors = []
+    for log in (root / 'run').glob('*/htex_slurm_managed/interchange.log'):
+        for line in text(log).splitlines():
+            match = re.search(r"Registration info for manager b'([\w.-]+)': (\{.*\})$", line)
+            if not match:
+                continue
+            try:
+                meta = ast.literal_eval(match[2])
+                host = meta['hostname'].split('.')[0]
+                directory = log.parent / f'block-{meta["block_id"]}' / match[1]
+                workers = sorted(p.name for p in directory.glob('worker_*.log')
+                                 if re.search(r'Worker \d+ started', text(p)))
+                report['managers'].append({'id': match[1], 'host': host, 'worker_logs': workers})
+            except (KeyError, TypeError, SyntaxError, ValueError):
+                continue
+    manager_hosts = {m['host'] for m in report['managers'] if m['worker_logs']}
+    if not grant_hosts or manager_hosts != set(grant_hosts):
+        errors.append('Parsl manager registrations and worker startup logs do not cover the allocated hosts')
+    node_count = len(grant_hosts)
+    for name, job in jobs.items():
+        expected = job['expected']
+        if not expected['full_node']:
+            continue
+        nodes = job['observed'].keys()
+        per_node = [grant_hosts[host] for host in nodes if host in grant_hosts]
+        expected_ram = min((min(h['memory_mib'], h.get('job_cgroup_memory_mib') or h['memory_mib'])
+                            - h.get('runner_memory_mib', 0) for h in per_node), default=0)
+        checks = {}
+        for rank in job['ranks']:
+            if 'live_steps' not in rank:
+                continue
+            sample = rank['live_steps']
+            workers = sample['workers']
+            app = sample['application']
+            tres = dict(item.split('=', 1) for item in app.get('TRES', '').split(',') if '=' in item)
+            ram = memory_mib(tres.get('mem', ''))
+            gpu_tres = {key: val for key, val in tres.items() if key == 'gres/gpu' or key.startswith('gres/gpu:')}
+            gpus = expected['gpus_per_node'] * expected['nodes']
+            observed_gpus = gpu_tres.get('gres/gpu', str(sum(int(v) for v in gpu_tres.values() if v.isdecimal())))
+            cpus = expected['cpus_per_node'] * expected['nodes']
+            valid = (len(workers) == 1 and workers[0].get('StepId', '').startswith(f'{batch}.')
+                     and workers[0].get('StepId') != app.get('StepId')
+                     and workers[0].get('Nodes') == workers[0].get('Tasks') == str(node_count)
+                     and 'gres/gpu' not in workers[0].get('TRES', '')
+                     and app.get('CPUs') == str(cpus) and observed_gpus == str(gpus)
+                     and ram is not None and math.isclose(ram, expected_ram * expected['nodes'], abs_tol=1))
+            checks[rank['host']] = {'ok': valid, 'requested_mib_per_node': expected_ram,
+                                    'allocated_mib_total': ram, 'application': app, 'workers': workers}
+        report['full_node_checks'][name] = checks
+        if not nodes or checks.keys() != nodes or not all(check['ok'] for check in checks.values()):
+            errors.append(f'{name}: did not verify full application CPU/GPU/RAM TRES with the GPU-free worker step active')
+    return report, errors
+
+
 def analyze(root, batch, scheduler=None):
     from parslbox.api import ParslBox, ParslBoxError
 
@@ -193,6 +257,10 @@ def analyze(root, batch, scheduler=None):
         errors.extend(f'{name}: {error}' for error in job['errors'])
     pairs, coverage, pair_errors = pair_reports(jobs)
     errors.extend(pair_errors)
+    workers = None
+    if plan.get('distributed_workers'):
+        workers, worker_errors = distributed_report(root, batch, hosts, jobs)
+        errors.extend(worker_errors)
     analysis_status = statuses.get(plan.get('analysis_id'))
     if scheduler:
         if scheduler['state'] != 'COMPLETED' or scheduler['exit_code'] != '0:0':
@@ -204,6 +272,7 @@ def analyze(root, batch, scheduler=None):
             'requested': {key: value for key, value in plan.items() if key != 'jobs'}, 'actual_grant': grant,
             'analysis_job': {'id': plan.get('analysis_id'), 'status': analysis_status},
             'jobs': jobs, 'pairs': pairs, 'same_host_subnode_overlap': coverage, 'errors': errors,
+            'distributed_workers': workers,
             'evidence_notes': ['LAMMPS rank bindings were measured immediately before exec, not inside MPI.',
                                'Python rank times use compute-node wall clocks; cross-node overlap assumes synchronized clocks.'],
             'first_actionable_error': first_actionable(root, plan, jobs) if errors and jobs else None}

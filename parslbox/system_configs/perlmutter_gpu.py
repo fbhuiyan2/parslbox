@@ -23,6 +23,7 @@ class PerlmutterGpuConfig(SystemConfig):
     """
 
     SYSTEM_NAME = 'perlmutter-gpu'
+    MANAGED_SLURM_DEFAULT = True
     CORES_PER_NODE = 128         # 64 physical cores, 128 logical with SMT
     GPUS_PER_NODE = 4            # 4x NVIDIA A100
     SCHEDULER = "SLURM"

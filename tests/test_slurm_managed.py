@@ -168,3 +168,141 @@ def test_static_dispatch_attempts_two_subnode_jobs_on_one_host(monkeypatch):
     monkeypatch.setattr(schedule_helpers, '_try_dispatch', dispatch)
     assert schedule_helpers.dispatch_static(ctx) == 2
     assert attempted == [1, 2]
+
+
+@pytest.mark.parametrize('profile,distributed', [('perlmutter-gpu', False), ('perlmutter-gpu-srun', True)])
+def test_perlmutter_default_preview_and_workers_without_mode_stanza(tmp_path, profile, distributed):
+    from parsl.launchers import SimpleLauncher, SrunLauncher
+    from parslbox.commands.helpers.resource_req import build_command_lines
+    from parslbox.resource_manager.slurm_steps import managed_worker_config
+    from parslbox.system_configs.loader import get_system_config
+
+    config = tmp_path / 'config.yaml'
+    config.write_text(f'{profile}:\n  mpi:\n    backend: srun\n    cpu_bind_method: cores\n')
+    result = build_command_lines([dict(job(1, gpus=2), app='python')], profile, config)
+    command = result['jobs'][0]['command']
+    assert '--exact' in command and '--overlap' not in command and '--cpu-bind=threads' in command
+    assert ('SLURM_STEP_ID' in shlex.split(command)) is distributed
+    assert ('SLURM_MPI_TYPE' in shlex.split(command)) is distributed
+    assert ('SLURM_JOB_ID' in shlex.split(command)) is False
+
+    system = get_system_config(profile)
+    hosts = tuple(HostGrant(f'n{i}', 128, 4, 32768) for i in range(2000))
+    config = managed_worker_config(system, StepSettings(), SlurmGrant('1', hosts), 3000, tmp_path, 0)
+    executor = config.executors[0]
+    launcher = executor.provider.launcher
+    if distributed:
+        assert isinstance(launcher, SrunLauncher)
+        assert executor.provider.nodes_per_block == len(hosts)
+        assert executor.max_workers_per_node == 2
+        flags = {'--overlap', '--exact', '--cpus-per-task=1', '--gres=none', '--mem=0', '--mpi=none'}
+        line = next(line for line in launcher('echo worker', 1, len(hosts)).splitlines() if line.startswith('srun '))
+        assert flags <= set(line.split())
+        assert 'SLURM_GPUS_PER_NODE' in executor.provider.worker_init
+        assert 'SLURM_JOB_NUM_NODES' not in executor.provider.worker_init
+    else:
+        assert isinstance(launcher, SimpleLauncher) and executor.provider.nodes_per_block == 1
+        assert executor.max_workers_per_node == 8
+
+
+@pytest.mark.parametrize('profile,apps,managed', [
+    ('perlmutter-gpu', ['python'], True),
+    ('perlmutter-gpu-srun', ['python'], True),
+    ('perlmutter-gpu-srun', ['lammps'], False),
+    ('perlmutter-gpu', ['orca'], False),
+    ('perlmutter-gpu', ['python', 'lammps'], 'reject'),
+    ('kestrel-gpu', ['python'], False),
+])
+def test_submission_auto_selects_scoped_launch_mode(tmp_path, monkeypatch, profile, apps, managed):
+    import subprocess
+    import yaml
+    from parslbox.api import ParslBox, ValidationError
+    from parslbox.utils.config_generator import ConfigGenerator
+
+    path = tmp_path / 'config.yaml'
+    config = yaml.safe_load(ConfigGenerator([profile], ['python', 'lammps', 'orca']).generate())
+    config[profile]['pbx_python_env_setup'] = 'module load python'
+    config['lammps'][profile]['mpi'] = {'backend': 'mpich'}
+    path.write_text(yaml.safe_dump(config))
+    api = ParslBox(db_path=tmp_path / 'jobs.db', config_path=path)
+    for app in apps:
+        work = tmp_path / app
+        work.mkdir()
+        (work / 'input.txt').write_text('')
+        env = work / 'env.sh'
+        env.touch()
+        ids, errors, _ = api.add_jobs([str(work)], app=app, config=profile, input_file='input.txt',
+                                     env_file=str(env), ranks_per_node=1, node_occupancy=1.0)
+        assert len(ids) == 1 and not errors
+    calls = []
+
+    def submit(argv, **kwargs):
+        assert argv == ['sbatch', 'submit.sh']
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, 'Submitted batch job 7\n', '')
+
+    monkeypatch.setattr(subprocess, 'run', submit)
+    args = dict(config=profile, job_name='test', queue='q', select='2', walltime=20,
+                project='acct', rundir=tmp_path / 'run', apps=apps)
+    if managed == 'reject':
+        with pytest.raises(ValidationError, match='cannot mix native srun'):
+            api.sbatch(**args)
+        assert not calls
+    else:
+        assert api.sbatch(**args)['success']
+        assert len(calls) == 1
+        script = (args['rundir'] / 'submit.sh').read_text()
+        if managed:
+            assert '--slurm-step-settings' in script and 'managed-v1' in script
+        elif profile.startswith('perlmutter-'):
+            assert '--slurm-step-settings legacy' in script
+        else:
+            assert '--slurm-step-settings' not in script
+
+
+def test_runtime_resolves_old_yaml_and_starts_distributed_workers(tmp_path, monkeypatch):
+    from parsl.launchers import SrunLauncher
+    from parslbox.commands import run
+    from parslbox.resource_manager import slurm_steps
+    from typer import Exit
+
+    profile = 'perlmutter-gpu-srun'
+    config = {profile: {'mpi': {'backend': 'srun'}}}
+    jobs = [dict(job(1, gpus=4, ranks=4), app='python', status='Ready')]
+    grant = SlurmGrant('7', (HostGrant('n1', 128, 4, 32768), HostGrant('n2', 128, 4, 32768)))
+    monkeypatch.setattr(run, 'setup_logging', lambda **_: None)
+    monkeypatch.setattr(run, 'load_full_config', lambda: config)
+    monkeypatch.setattr(run.database, 'get_jobs', lambda _db, status: jobs if status == 'Ready' else [])
+    monkeypatch.setattr(slurm_steps, 'read_grant', lambda _: grant)
+
+    def load(config):
+        assert isinstance(config.executors[0].provider.launcher, SrunLauncher)
+        assert config.executors[0].provider.nodes_per_block == 2
+        assert (tmp_path / 'slurm_grant.json').is_file()
+        raise ValueError('stop after selecting the executor')
+
+    monkeypatch.setattr(run.parsl, 'load', load)
+    with pytest.raises(Exit):
+        run._run_engine(profile, tmp_path, 20 * 60)
+
+
+@pytest.mark.parametrize('managed,backend', [(True, 'mpich'), (False, 'srun')])
+def test_dynamic_jobs_for_another_engine_remain_queued(monkeypatch, tmp_path, managed, backend):
+    from parslbox.commands.helpers import schedule_helpers as sh
+    from parslbox.system_configs.loader import get_system_config
+
+    profile = 'perlmutter-gpu'
+    row = dict(job(7, gpus=1), app='python', status='Ready')
+    ctx = sh.SchedulerContext(db_path=tmp_path / 'jobs.db', scheduler='SLURM', owner='1', config_name=profile,
+                              resource_manager=SimpleNamespace(free_node_capacity=lambda: 1,
+                                                               grant=SimpleNamespace(hosts=['n1'])),
+                              job_tracker=None, status_buffer=None, system_config=get_system_config(profile),
+                              app_instances={}, app_configs={}, mpi_configs={}, restarting_job_ids=set(),
+                              fut_to_item={}, shutdown_at=None, slurm_steps=StepSettings() if managed else None,
+                              full_yaml_config={'python': {profile: {'mpi': {'backend': backend}}}})
+    monkeypatch.setattr(sh.database, 'get_runnable_jobs', lambda *a, **kw: [row])
+    monkeypatch.setattr('parslbox.utils.pbx_config_utils.load_app_config', lambda **kwargs: {})
+    monkeypatch.setattr(sh, '_fail_job', lambda *a: pytest.fail('wrong-engine job must remain queued'))
+    assert sh.dispatch_dynamic(ctx, None, None) == 0
+    assert ctx.deferred_launcher_apps == {'python'}
+    assert not ctx.app_instances

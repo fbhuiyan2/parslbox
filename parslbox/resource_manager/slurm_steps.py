@@ -27,6 +27,39 @@ SRUN_CPUS_PER_TASK SRUN_OVERLAP SRUN_EXCLUSIVE SRUN_EXPORT_ENV'''.split()
 _GPU_ENV = ('CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES',
             'ZE_AFFINITY_MASK', 'GPU_DEVICE_ORDINAL', 'ONEAPI_DEVICE_SELECTOR')
 _NAME = r'[A-Za-z0-9_.-]+'
+_OUTER_STEP_STATE = '''SLURM_STEP_ID SLURM_STEPID SLURM_STEP_NODELIST SLURM_STEP_NUM_NODES
+SLURM_STEP_NUM_TASKS SLURM_STEP_TASKS_PER_NODE SLURM_STEP_GPUS SLURM_PROCID SLURM_LOCALID
+SLURM_NODEID SLURM_GTIDS SLURM_MPI_TYPE SLINGSHOT_SVC_IDS SLINGSHOT_VNIS SLINGSHOT_DEVICES
+SLINGSHOT_TCS PMI_RANK PMI_SIZE PMI_FD PMI_PORT PMIX_RANK PMIX_NAMESPACE'''.split()
+
+
+def managed_worker_config(system, settings, grant, njobs, run_dir, retries):
+    from parsl.config import Config
+    from parsl.executors import HighThroughputExecutor
+    from parsl.launchers import SimpleLauncher, SrunLauncher
+    from parsl.providers import LocalProvider
+
+    distributed = getattr(system, 'MANAGED_SLURM_DISTRIBUTED_WORKERS', False)
+    nodes = len(grant.hosts) if distributed else 1
+    if distributed:
+        # Only the outer manager step overlaps. Slurm does not debit an overlap
+        # step from the CPU/RAM available to exact application steps.
+        launcher = SrunLauncher(overrides='--overlap --exact --ntasks-per-node=1 --cpus-per-task=1 '
+                                           '--cpu-bind=none --gres=none --mem=0 --mpi=none --export=ALL '
+                                           '--kill-on-bad-exit=1 --job-name=pbx-workers')
+        # Parsl's launcher itself reads the allocation-wide SLURM_JOB_NUM_NODES.
+        worker_init = 'unset ' + ' '.join([*_STEP_DEFAULTS, *_GPU_ENV])
+        worker_cap = min(settings.worker_limit, (njobs + nodes - 1) // nodes, min(h.cpus for h in grant.hosts))
+    else:
+        launcher = SimpleLauncher()
+        worker_init = ''
+        worker_cap = min(njobs, settings.worker_limit, sum(h.cpus for h in grant.hosts))
+    return Config(executors=[HighThroughputExecutor(
+        label='htex_slurm_managed', max_workers_per_node=worker_cap,
+        cores_per_worker=0.01, prefetch_capacity=0,
+        provider=LocalProvider(init_blocks=1, max_blocks=1, nodes_per_block=nodes,
+                               launcher=launcher, worker_init=worker_init),
+    )], run_dir=str(run_dir), retries=retries)
 
 
 @dataclass(frozen=True)
@@ -70,6 +103,31 @@ class StepSettings:
 
     def serialize(self):
         return json.dumps(asdict(self), separators=(',', ':'))
+
+
+LEGACY = 'legacy'
+
+
+def select_step_settings(system, config, mpi_configs):
+    """Choose one application engine for the selected Slurm batch or preview."""
+    if system.SCHEDULER != 'SLURM':
+        return None
+    profile = config.get(system.SYSTEM_NAME, {})
+    settings = StepSettings.from_config(profile)
+    automatic = 'slurm_steps' not in profile and getattr(system, 'MANAGED_SLURM_DEFAULT', False)
+    if not settings and not automatic:
+        return None
+    native = {app for app, mpi in mpi_configs.items() if native_slurm_app(app, mpi)}
+    other = set(mpi_configs) - native
+    if other and (settings or native):
+        names = ', '.join(sorted(other))
+        raise ValueError(f'Managed Slurm cannot mix native srun with other launchers or ORCA ({names}). '
+                         'Submit or preview the apps separately using the app filter.')
+    return settings or (StepSettings() if native else None)
+
+
+def native_slurm_app(app, mpi):
+    return mpi.backend.value == 'srun' and app != 'orca'
 
 
 @dataclass(frozen=True)
@@ -252,7 +310,7 @@ class StepPlan:
         return (f'{", ".join(self.hosts)}: {self.shape.cpus} CPUs, '
                 f'{self.shape.gpus_per_node} GPUs, {self.memory_mib} MiB per host')
 
-    def command(self, settings, mpi, job_options='', *, hook=False):
+    def command(self, settings, mpi, job_options='', *, hook=False, from_worker_step=False):
         """Render the same request for previews and runtime (without guessing live RAM)."""
         if mpi.backend.value != 'srun' or mpi.use_gpu_wrapper or mpi.disable:
             raise ValueError('Managed Slurm requires native srun, without MPI wrappers or disable rules')
@@ -260,7 +318,8 @@ class StepPlan:
         if not re.fullmatch(r'[/A-Za-z0-9_.-]+', command) or Path(command).name != 'srun':
             raise ValueError('Managed Slurm requires a single srun executable')
         options = _site_options(shlex.split(' '.join([*mpi.add, job_options or ''])))
-        args = ['env', *(item for key in (*_STEP_DEFAULTS, *_GPU_ENV) for item in ('-u', key)),
+        unset = (*_STEP_DEFAULTS, *_GPU_ENV, *(_OUTER_STEP_STATE if from_worker_step else ()))
+        args = ['env', *(item for key in unset for item in ('-u', key)),
                 command, '--exact', '--immediate=30', '--export=ALL', '--job-name=' + (self.name + '-hook' if hook else self.name),
                 f'--nodes={1 if hook else self.shape.nodes}', '--nodelist=' + ','.join(self.hosts[:1] if hook else self.hosts),
                 f'--ntasks={1 if hook else self.shape.ranks * self.shape.nodes}',

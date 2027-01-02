@@ -3,6 +3,8 @@
 import ctypes as C
 import json
 import os
+import re
+import subprocess
 import time
 import sys
 from pathlib import Path
@@ -79,6 +81,16 @@ def memory_evidence():
     return data
 
 
+def live_step_evidence(batch, step):
+    # Only one rank per node in full-node cases queries the controller.
+    output = subprocess.run(['scontrol', '-o', 'show', 'step', batch], check=True,
+                            capture_output=True, text=True, timeout=10).stdout
+    fields = [dict(re.findall(r'(?:^|\s)([\w]+)=([^\s]+)', line)) for line in output.splitlines()]
+    active = [row for row in fields if row.get('State') == 'RUNNING']
+    return {'application': next((row for row in active if row.get('StepId') == f'{batch}.{step}'), {}),
+            'workers': [row for row in active if row.get('Name') == 'pbx-workers']}
+
+
 def main():
     case = json.loads(Path('case.json').read_text())
     rank = int(os.environ['SLURM_PROCID'])
@@ -92,6 +104,11 @@ def main():
             raise ValueError('Missing the LAMMPS executable')
         evidence['uuid'] = GPUOps().exercise(case['gpus_per_rank'])
         evidence['memory'] = memory_evidence()
+        if case.get('inspect_worker_step') and os.environ.get('SLURM_LOCALID') == '0':
+            try:
+                evidence['live_steps'] = live_step_evidence(evidence['batch'], evidence['step'])
+            except (OSError, subprocess.SubprocessError) as exc:
+                evidence['live_step_error'] = str(exc)
         evidence['start'] = time.time()
         if lammps:
             # Keep the Slurm task PID, environment and any inherited PMI descriptors.

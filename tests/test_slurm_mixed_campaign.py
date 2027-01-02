@@ -72,6 +72,34 @@ def make_evidence(kit, root, batch, *, collide=False, wrong_lammps_size=False, s
     return plan
 
 
+def make_worker_evidence(kit, root, plan, failure):
+    path = root / 'run' / '000' / 'htex_slurm_managed'
+    path.mkdir(parents=True)
+    registrations = []
+    for node in range(1, 3):
+        mid = f'manager-{node}'
+        registrations.append(f"INFO Registration info for manager {mid.encode()!r}: "
+                             f"{dict(hostname=f'n{node}', block_id='0', worker_count=2)!r}\n")
+        directory = path / 'block-0' / mid
+        directory.mkdir(parents=True)
+        if failure != 'worker-missing' or node == 1:
+            (directory / 'worker_0.log').write_text('INFO Worker 0 started\n')
+    (path / 'interchange.log').write_text(''.join(registrations))
+    for job in plan['jobs']:
+        if not job['full_node']:
+            continue
+        for node in range(job['nodes']):
+            rank_file = root / job['name'] / f'rank-{node * job["ranks_per_node"]}.json'
+            rank = json.loads(rank_file.read_text())
+            cpus = job['cpus_per_node'] * job['nodes']
+            memory = (30 if failure == 'worker-memory' else 32) * job['nodes']
+            rank['live_steps'] = {'application': {'StepId': f'1138.{rank["step"]}', 'CPUs': str(cpus),
+                                                   'TRES': f'cpu={cpus},mem={memory}G,gres/gpu={job["gpus"]}'},
+                                  'workers': [{'StepId': '1138.50', 'Nodes': '2', 'Tasks': '2',
+                                               'TRES': ('cpu=2,gres/gpu=2' if failure == 'worker-gpu' else 'cpu=2')}]}
+            rank_file.write_text(json.dumps(rank))
+
+
 @pytest.mark.parametrize('site,partition,qos', [('kestrel', 'gpu-h100s', None), ('perlmutter', None, 'regular')])
 def test_registers_fresh_both_apps_and_analysis(kit, tmp_path, site, partition, qos):
     config = config_file(tmp_path, kit.SITES[site])
@@ -98,10 +126,12 @@ def test_registers_fresh_both_apps_and_analysis(kit, tmp_path, site, partition, 
         kit.register(root, plan, effective, exe)
 
 
-@pytest.mark.parametrize('failure', [None, 'collide', 'mpi', 'serial', 'no-analysis', 'no-grant'])
+@pytest.mark.parametrize('failure', [None, 'collide', 'mpi', 'serial', 'no-analysis', 'no-grant',
+                                     'distributed', 'worker-missing', 'worker-gpu', 'worker-memory'])
 def test_one_command_one_submit_and_final_report(kit, tmp_path, monkeypatch, failure):
     root = tmp_path / 'run-mixed'
-    cfg = config_file(tmp_path, 'kestrel-gpu')
+    distributed = failure == 'distributed' or (failure or '').startswith('worker-')
+    cfg = config_file(tmp_path, 'perlmutter-gpu' if distributed else 'kestrel-gpu')
     monkeypatch.setattr(kit.shutil, 'which', lambda cmd: f'/fake/{cmd}')
     calls = []
     real_run = subprocess.run
@@ -115,6 +145,11 @@ def test_one_command_one_submit_and_final_report(kit, tmp_path, monkeypatch, fai
                 assert directive in script
             assert '--respawn' not in script
             assert '--exclusive' not in script
+            if distributed:
+                assert '--config perlmutter-gpu-srun' in script
+                effective = yaml.safe_load((root / 'config.yaml').read_text())
+                assert 'slurm_steps' not in effective['perlmutter-gpu-srun']
+                assert effective['lammps-kk']['perlmutter-gpu-srun']['environment_setup'] == 'export USER_SITE_TEST=1'
             return subprocess.CompletedProcess(args, 0, 'Submitted batch job 1138\n', '')
         if args[0] == 'squeue':
             return subprocess.CompletedProcess(args, 0, '', '')
@@ -122,6 +157,8 @@ def test_one_command_one_submit_and_final_report(kit, tmp_path, monkeypatch, fai
             return real_run(args, **kwargs)
         plan = make_evidence(kit, root, '1138', collide=failure == 'collide', wrong_lammps_size=failure == 'mpi',
                              serialize=failure == 'serial')
+        if distributed:
+            make_worker_evidence(kit, root, plan, failure)
         api = kit.pbx(root)
         if failure != 'no-analysis':
             api.update_jobs([job['id'] for job in plan['jobs']], status='Done')
@@ -138,15 +175,22 @@ def test_one_command_one_submit_and_final_report(kit, tmp_path, monkeypatch, fai
         return subprocess.CompletedProcess(args, 0, '1138|COMPLETED|0:0\n', '')
 
     monkeypatch.setattr(subprocess, 'run', fake_scheduler)
-    rc = kit.main(['--root', str(root), '--site', 'kestrel', '--config', str(cfg), '--partition', 'gpu-h100s',
-                   '--account', 'bpms', '--confirm'])
+    options = ['--site', 'perlmutter', '--distributed-workers', '--qos', 'holiday_gpu'] if distributed else [
+        '--site', 'kestrel', '--partition', 'gpu-h100s']
+    rc = kit.main(['--root', str(root), '--config', str(cfg), '--account', 'proj', '--confirm', *options])
     assert len(calls) == 1
     report = json.loads((root / 'report.json').read_text())
     assert report['batch_id'] == '1138'
     assert report['scheduler']['state'] == 'COMPLETED'
-    assert report['ok'] == (failure is None)
-    assert rc == bool(failure)
-    if failure is None:
+    assert report['ok'] == (failure in (None, 'distributed'))
+    assert rc == (failure not in (None, 'distributed'))
+    if distributed:
+        assert report['distributed_workers']['full_node_checks']
+        if failure == 'distributed':
+            assert {m['host'] for m in report['distributed_workers']['managers']} == {'n1', 'n2'}
+        else:
+            assert any('worker' in error for error in report['errors'])
+    elif failure is None:
         assert all(report['same_host_subnode_overlap'].values())
         assert report['analysis_job']['status'] == 'Done'
     elif failure == 'collide':

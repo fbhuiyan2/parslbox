@@ -19,14 +19,18 @@ For managed, non-exclusive shared `pack`, `verify` returns `ok: false` unless th
 
 - The batch-time reader uses the Slurm environment and `scontrol` for actual per-host CPU/GPU/RAM grants. It refuses missing or inconsistent grants. Installed hardware is not a fallback.
 - CPU, GPU, and RAM admission are independent per-host checks. Full-node plans lock hosts, and all reservations persist until named steps disappear.
-- Native `srun` sets binding, memory, and GPU visibility; the ledger assigns no Linux device identifiers. Managed mode requires a batch-local Parsl manager and refuses Message Passing Interface (MPI) wrappers, disable rules, and the outer-`srun` profile `perlmutter-gpu-srun`.
+- Native `srun` sets binding, memory, and GPU visibility; the ledger assigns no Linux device identifiers. Managed mode refuses Message Passing Interface (MPI) wrappers and disable rules. It supports batch-local workers and the `perlmutter-gpu-srun` profile with one manager per allocated compute node and local workers.
 - Managed `slurm-probe` preprocess/postprocess hooks from `hook_app.py` run as separate exact, one-CPU/no-GPU `srun` steps. Verification requires JavaScript Object Notation (JSON) markers `hook-pre.json` and `hook-post.json` with a job host, one CPU, no CUDA devices, and step identifiers distinct from rank steps.
 
-A profile may set `slurm_steps: {mode: managed-v1, cpu_bind: threads, runner_memory_mib: 2048, worker_limit: 8}`. The `*_mib` fields use mebibytes. Runner memory is reserved on the batch host. The `worker_limit` cap applies to step launchers, not application ranks. Set `step_memory_mib` inside `slurm_steps` for a profile default or `app.system.slurm_step_memory_mib` for an app override.
+On Perlmutter, `perlmutter-gpu` and `perlmutter-gpu-srun` automatically use the managed app engine when the selected apps use native `srun` and none is ORCA. No YAML edit is needed. Submit native `srun` apps separately from apps that use other launchers or ORCA. For distributed workers, the outer manager `srun` is GPU-free and uses `--overlap`; application `srun` steps use `--exact` without `--overlap`. The probe commands below target only `perlmutter-gpu`, while the mixed kit covers distributed workers.
 
-Default memory is usable host RAM times the larger of the CPU and GPU fractions of the host grant. Multi-host steps use the minimum proportional default across selected hosts for uniform `--mem`. Explicit overrides must fit every selected host.
+Regular Kestrel configs remain legacy pending the rollout check. The probe and mixed kits explicitly select managed mode on Kestrel, and the probe kit also does so on Perlmutter unless `--legacy` is supplied. Do not add a stanza solely to enable managed mode on Perlmutter. Existing explicit legacy remains available for diagnostic A/B comparisons.
 
-Registration writes `ROOT/config.yaml`, replacing profile `slurm_steps` and `sched_opts` and clearing the Python app memory override. Inspect that copy for effective values. Omitting `slurm_steps` or using exactly `{mode: legacy}` preserves legacy behavior. The campaign does not auto-size `sbatch` allocations.
+Existing managed profiles may set `slurm_steps` fields including `cpu_bind: threads`, `runner_memory_mib: 2048`, and `worker_limit: 8`. The `*_mib` fields use mebibytes. Runner memory is reserved on the batch host, with no extra deduction for each remote worker node. The `worker_limit` cap applies to step launchers, not application ranks. For profiles that already have a stanza, `step_memory_mib` sets a profile default; `app.system.slurm_step_memory_mib` overrides it for an app.
+
+`memory_mib` records the Slurm allocation, while `job_cgroup_memory_mib` records a readable enforced cgroup-v2 cap on the batch node. Default step memory multiplies the larger of the CPU and GPU fractions of the host grant by usable RAM after runner headroom. Usable RAM uses the lower allocation or cap when both are available. Multi-host steps use the minimum proportional default across selected hosts for uniform `--mem`. Explicit overrides must fit every selected host.
+
+Registration writes `ROOT/config.yaml`, replacing profile `slurm_steps` and `sched_opts` and clearing the Python app memory override. Inspect that copy for effective values. Outside the campaign's explicit settings, omitting `slurm_steps` preserves legacy behavior except for the automatic Perlmutter profiles above. Exactly `{mode: legacy}` explicitly selects legacy behavior. The campaign does not auto-size `sbatch` allocations.
 
 Install the same checkout revision in the submitting and compute environments. Use absolute `--config` and `--root` paths. Compute nodes need read access to the checkout and write access to the root. Managed registration records an absolute `hook_app.py` path and copies `probe.py` into each job directory.
 
@@ -71,7 +75,7 @@ Run `verify` after batch output is complete. It exits nonzero on failed checks. 
 
 Each rank records CPU affinity, `CUDA_VISIBLE_DEVICES`, and universally unique identifiers (UUIDs) for CUDA devices. For every expected visible device, the probe performs a four-byte driver allocation, write, host readback, and free. Device-memory capacity is not measured.
 
-CUDA visibility, UUIDs, and driver operations do not certify device cgroup isolation on all sites. Slurm `--mem`, case-table figures, and cgroup-v2 data describe host RAM, not video random-access memory (VRAM). Coverage is CUDA only, with no AMD or Intel GPU claims. Unreadable cgroup-v2 memory evidence produces a `verify` note.
+CUDA visibility, UUIDs, and driver operations do not certify device cgroup isolation on all sites. Slurm `--mem` and case-table figures describe host RAM allocation, while readable cgroup-v2 `memory.max` data describe enforced caps. Neither describes video random-access memory (VRAM). Coverage is CUDA only, with no AMD or Intel GPU claims. Unreadable cgroup-v2 memory evidence produces a `verify` note.
 
 No custom LAMMPS case is included. Separate reruns may use the same configured environment, outside campaign verification.
 

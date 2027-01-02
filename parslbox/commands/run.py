@@ -237,27 +237,56 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         if unsupported:
             raise LocalRunError(f"Local runs support exactly one node; multi-node jobs selected: {unsupported}")
 
+    deferred_launcher_apps = set()
     njobs = len(filtered_jobs)
     logger.info(f"Found {njobs} jobs to execute.")
 
     # Track Parsl loading state for signal handler (must be defined before use)
     parsl_loaded_flag = {'loaded': False}
 
+    # Read the same config/job launcher choices used by submission and previews.
+    try:
+        full_yaml_config = load_full_config(local_run.config_path) if local_run else load_full_config()
+    except FileNotFoundError:
+        full_yaml_config = {}
+        logger.warning("No config.yaml found, using default MPI settings")
+
     managed = None
-    if slurm_step_settings is not None:
-        from parslbox.resource_manager.slurm_steps import StepSettings, read_grant
+    if not local_run:
+        from dataclasses import asdict
+        import json
+        from parslbox.resource_manager.slurm_steps import (
+            LEGACY, StepSettings, native_slurm_app, read_grant, select_step_settings,
+        )
 
         try:
-            managed = StepSettings.deserialize(slurm_step_settings)
             system_config = get_system_config(config_name)
-            if system_config.SCHEDULER != 'SLURM' or config_name == 'perlmutter-gpu-srun':
-                raise ValueError('Managed Slurm requires a batch-local Parsl manager')
-            grant = read_grant(managed)
-            logger.info('Managed Slurm allocation: %s', grant)
-            from dataclasses import asdict
-            import json
-
-            (run_dir / 'slurm_grant.json').write_text(json.dumps(asdict(grant), indent=2) + '\n')
+            if slurm_step_settings not in (None, LEGACY):
+                if system_config.SCHEDULER != 'SLURM':
+                    raise ValueError('Managed Slurm requires a Slurm system profile')
+                managed = StepSettings.deserialize(slurm_step_settings)
+            if (managed or getattr(system_config, 'MANAGED_SLURM_DEFAULT', False) or
+                    (system_config.SCHEDULER == 'SLURM' and 'slurm_steps' in full_yaml_config.get(config_name, {}))):
+                resolved = {app: load_mpi_config(config_name, app, system_config, full_yaml_config)
+                            for app in {job['app'] for job in filtered_jobs}}
+                if slurm_step_settings is None:
+                    managed = select_step_settings(system_config, full_yaml_config, resolved)
+                elif managed:
+                    deferred_launcher_apps = {app for app, mpi in resolved.items() if not native_slurm_app(app, mpi)}
+                else:
+                    deferred_launcher_apps = {app for app, mpi in resolved.items()
+                                              if select_step_settings(system_config, full_yaml_config, {app: mpi})}
+                if deferred_launcher_apps:
+                    logger.warning('Leaving jobs queued for incompatible launchers: %s',
+                                   ', '.join(sorted(deferred_launcher_apps)))
+                    filtered_jobs = [job for job in filtered_jobs if job['app'] not in deferred_launcher_apps]
+                    njobs = len(filtered_jobs)
+                    if not njobs:
+                        return
+            if managed:
+                grant = read_grant(managed)
+                logger.info('Managed Slurm allocation: %s', grant)
+                (run_dir / 'slurm_grant.json').write_text(json.dumps(asdict(grant), indent=2) + '\n')
         except (ValueError, OSError) as exc:
             logger.error('%s', exc)
             raise typer.Exit(1) from exc
@@ -272,20 +301,10 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
             local_run.checkpoint()
             local_run.dfk = parsl.load(parsl_config)
         elif managed:
-            from parsl.config import Config
-            from parsl.executors import HighThroughputExecutor
-            from parsl.launchers import SimpleLauncher
-            from parsl.providers import LocalProvider
+            from parslbox.resource_manager.slurm_steps import managed_worker_config
 
             scheduler = 'SLURM'
-            # Workers launch steps, not application ranks. Do not size them from
-            # hardware GPUs or pin them to the CPUs application steps will use.
-            worker_cap = min(njobs, managed.worker_limit, sum(h.cpus for h in grant.hosts))
-            parsl_config = Config(executors=[HighThroughputExecutor(
-                label='htex_slurm_managed', max_workers_per_node=worker_cap,
-                cores_per_worker=0.01, prefetch_capacity=0,
-                provider=LocalProvider(init_blocks=1, max_blocks=1, launcher=SimpleLauncher()),
-            )], run_dir=str(run_dir), retries=retries)
+            parsl_config = managed_worker_config(system_config, managed, grant, njobs, run_dir, retries)
             parsl.load(parsl_config)
         else:
             parsl_config, scheduler = load_config(
@@ -313,8 +332,6 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
 
         resource_manager = SlurmAdmission(grant, managed, system_config, job_tracker)
     else:
-        if not local_run:
-            system_config = get_system_config(config_name)
         resource_manager = system_config.create_resource_manager(job_tracker)
     logger.info(f"Initialized resource manager for {config_name}")
 
@@ -363,13 +380,6 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         atexit_handler = create_atexit_handler(status_buffer, logger)
         atexit.register(atexit_handler)
         logger.info("Registered cleanup handlers (status buffer flushes once per dispatch pass)")
-
-    # Pre-load full YAML config for MPI settings
-    try:
-        full_yaml_config = load_full_config(local_run.config_path) if local_run else load_full_config()
-    except FileNotFoundError:
-        full_yaml_config = {}
-        logger.warning("No config.yaml found, using default MPI settings")
 
     # Pre-load App Contexts and MPI configs
     unique_app_names = list(set(job['app'] for job in filtered_jobs))
@@ -441,6 +451,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         full_yaml_config=full_yaml_config,
         local_run=local_run,
         slurm_steps=managed,
+        deferred_launcher_apps=deferred_launcher_apps,
     )
     if local_run:
         for app_name in unique_app_names:

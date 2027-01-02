@@ -28,6 +28,7 @@ class PerlmutterGpuSrunConfig(PerlmutterGpuConfig):
     """Same hardware as perlmutter-gpu; one manager per compute node via srun."""
 
     SYSTEM_NAME = "perlmutter-gpu-srun"
+    MANAGED_SLURM_DISTRIBUTED_WORKERS = True
 
     def get_config(self, run_dir: Path, retries: int = 0,
                    max_workers: Optional[int] = None) -> Config:
