@@ -127,16 +127,12 @@ MPI_CONFIG_NOTES = '''# --------------------------------------------------------
 #   which selects cores physically near each assigned GPU when a CPU affinity
 #   map is available for the system.
 #
-# srun Backend (SLURM):
-#   pbx generates native SLURM flags based on job type:
-#   Full/multi-node:
-#     --cpus-per-task=D --cpu-bind=cores   (cpu_bind_method: cores)
-#     --gpus-per-node=N --gpu-bind=map_gpu:0,1,...,N-1  (GPU jobs)
-#   Sub-node:
-#     --cpu-bind=mask_cpu:<hex>            (per-rank CPU isolation)
-#     --gpu-bind=map_gpu:<pbx_gpu_ids>    (per-rank GPU isolation)
-#     --overlap                           (concurrent step execution)
-#   No GPU wrapper scripts needed — SLURM handles GPU binding natively.
+# srun Backend (Slurm):
+#   Existing backend: srun configs use exact steps inside the Slurm allocation.
+#   ParslBox reserves CPU/GPU/RAM counts; Slurm chooses device and CPU IDs.
+#   Application steps use thread binding without --overlap or GPU wrappers.
+#   The only supported launcher addition is a single --mpi=<plugin> option.
+#   Optional app-level slurm_step_memory_mib sets memory per node for that app.
 #
 # Template Variables (for use in 'add'):
 #   {total_ranks}    - Total number of MPI ranks

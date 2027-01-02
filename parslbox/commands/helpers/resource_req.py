@@ -344,7 +344,7 @@ def build_command_lines(jobs: List[dict], system_name: str,
     effective_cores = sys_config.CORES_PER_NODE - len(excluded)
 
     full_config = load_full_config(config_path)
-    from parslbox.resource_manager.slurm_steps import StepPlan, StepShape, select_step_settings
+    from parslbox.resource_manager.slurm_steps import StepPlan, StepShape, uses_slurm_steps
 
     mpi_configs: Dict[str, Any] = {}
     mpi_errors = {}
@@ -355,10 +355,10 @@ def build_command_lines(jobs: List[dict], system_name: str,
         except Exception as exc:
             mpi_errors[app] = f"Error loading MPI config for app '{app}': {exc}"
     try:
-        managed = select_step_settings(sys_config, full_config, mpi_configs)
+        managed = uses_slurm_steps(sys_config, mpi_configs)
         selection_error = None
     except ValueError as exc:
-        managed, selection_error = None, str(exc)
+        managed, selection_error = False, str(exc)
     rows = []
 
     tmp_dir = tempfile.mkdtemp(prefix="pbx_cmdline_preview_")
@@ -386,12 +386,16 @@ def build_command_lines(jobs: List[dict], system_name: str,
                 if managed:
                     shape = StepShape.from_job(job_spec, sys_config)
                     app = full_config.get(app_name, {}).get(system_name, {})
-                    mem = app.get('slurm_step_memory_mib', managed.step_memory_mib)
+                    mem = app.get('slurm_step_memory_mib')
+                    if mem is not None and (type(mem) is not int or mem < 1):
+                        raise ValueError('slurm_step_memory_mib must be a positive integer')
                     plan = StepPlan(shape, tuple(f'host-{i}' for i in range(shape.nodes)), mem, 'pbx-preview')
                     command = plan.command(
-                        managed, mpi_cfg, job.get('mpi_opts'),
-                        from_worker_step=getattr(sys_config, 'MANAGED_SLURM_DISTRIBUTED_WORKERS', False),
+                        mpi_cfg, job.get('mpi_opts'),
+                        from_worker_step=getattr(sys_config, 'SLURM_DISTRIBUTED_WORKERS', False),
                     )
+                elif app_name == 'orca':
+                    command = '(ORCA launches its own MPI; no external launcher)'
                 else:
                     assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
                     builder = MPICommandBuilder(mpi_cfg, sys_config)

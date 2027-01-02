@@ -1,56 +1,20 @@
 """
 MPI Command Builder for ParslBox
 
-Generates MPI launch commands for three backends: OpenMPI (mpirun),
-MPICH (mpiexec), and SLURM (srun).
+Generates MPI launch commands for OpenMPI (mpirun) and MPICH (mpiexec).
 
 Command Structure:
     {mpi_cmd} {mpi_args} {mpi_extra} {wrapper} {exe} {exe_args}
 
 Where:
-    - mpi_cmd: The launcher command (mpirun, mpiexec, srun)
+    - mpi_cmd: The launcher command (mpirun, mpiexec)
     - mpi_args: Core MPI flags (ranks, ranks per node)
     - mpi_extra: Optional advanced flags (CPU binding, hostlist, GPU flags)
     - wrapper: Optional GPU wrapper script (openmpi/mpich only)
     - exe: The executable
     - exe_args: Application arguments
 
-srun Backend Design:
-    The srun backend uses native SLURM flags for GPU and CPU binding
-    instead of wrapper scripts. Key design decisions:
-
-    GPU binding:
-    - Full/multi-node jobs: --gpus-per-node=N --gpu-bind=map_gpu:0,1,...,N-1
-      All GPUs on each assigned node are used, so explicit mapping is safe.
-    - Sub-node jobs: --gpu-bind=map_gpu:{pbx_assigned_gpu_ids}
-      pbx passes the exact GPU IDs from its resource manager so concurrent
-      steps get non-overlapping GPUs.
-
-    GPU ID tracking:
-    - pbx GPU ID tracking IS load-bearing for sub-node srun jobs. The
-      resource manager assigns specific GPU IDs (e.g., 0,1 for job A and
-      2,3 for job B) and these are passed directly to --gpu-bind=map_gpu.
-    - SLURM does NOT auto-partition GPUs between concurrent steps via
-      --exact or --gpus-per-task on all systems (verified on Perlmutter).
-    - CUDA_VISIBLE_DEVICES env var injection (in models.py get_env_vars)
-      is muted for srun — GPU binding is handled entirely via --gpu-bind.
-
-    CPU binding:
-    - Full/multi-node: --cpus-per-task=N --cpu-bind=cores|threads
-      (configurable via cpu_bind_method: "cores" or "threads").
-    - Sub-node: --cpu-bind=mask_cpu:{hex_bitmask} computed from
-      pbx-assigned core IDs. This provides true CPU isolation between
-      concurrent steps — --cpu-bind=cores does NOT partition CPUs
-      between steps on SLURM (all steps get the same first N cores).
-
-    Concurrent sub-node steps:
-    - --overlap allows multiple srun steps to run on the same node
-      simultaneously. Without it, steps serialize even with explicit
-      resource binding. Do NOT use --exact (serializes steps) or
-      --exclusive (also serializes).
-
-    All srun jobs include -N {num_nodes} to prevent SLURM from
-    spreading tasks to unassigned nodes.
+Native Slurm steps are built by slurm_steps.py.
 """
 
 import logging
@@ -72,22 +36,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def cores_to_hex_mask(core_ids: list) -> str:
-    """Convert a list of CPU core IDs to a hex bitmask string for --cpu-bind=mask_cpu."""
-    mask = 0
-    for core in core_ids:
-        mask |= (1 << core)
-    return hex(mask)
-
-
-def gpus_to_hex_mask(gpu_ids: list) -> str:
-    """Convert a list of GPU IDs to a hex bitmask string for --gpu-bind=mask_gpu."""
-    mask = 0
-    for gpu in gpu_ids:
-        mask |= (1 << gpu)
-    return hex(mask)
-
-
 class MPICommandBuilder:
     """
     Simplified MPI command builder that starts with minimal commands
@@ -102,6 +50,8 @@ class MPICommandBuilder:
             mpi_config: MPI configuration object
             system_config: System configuration for resource info
         """
+        if mpi_config.backend == MPIBackend.SRUN:
+            raise ValueError('Native srun commands require a Slurm step plan')
         self.config = mpi_config
         self.system_config = system_config
     
@@ -132,8 +82,7 @@ class MPICommandBuilder:
         
         # Build command parts
         mpi_cmd = self.config.get_mpi_command()
-        num_nodes = getattr(job_spec, "num_nodes", 1)
-        mpi_args = self._build_mpi_args(total_ranks, ranks_per_node, num_nodes)
+        mpi_args = self._build_mpi_args(total_ranks, ranks_per_node)
         mpi_extra = self._build_mpi_extra(assignment, job_spec, job_path, context)
 
         # Apply disable/add to ALL flags so users can override core args too
@@ -141,9 +90,9 @@ class MPICommandBuilder:
         all_flags = self._apply_disable(all_flags)
         all_flags = self._apply_add(all_flags, context)
 
-        # Add GPU wrapper if enabled (srun uses native SLURM GPU binding instead)
+        # Add GPU wrapper if enabled
         wrapper = ""
-        if self.config.use_gpu_wrapper and job_spec.is_gpu_job() and self.config.backend != MPIBackend.SRUN:
+        if self.config.use_gpu_wrapper and job_spec.is_gpu_job():
             wrapper = self._generate_gpu_wrapper(assignment, job_spec, job_path)
             if "gpu-wrapper" in " ".join(self.config.disable):
                 wrapper = ""  # Disabled via config
@@ -271,7 +220,7 @@ class MPICommandBuilder:
         else:
             return generate_mpich_gpu_wrapper(assignment, self.system_config, job_spec, job_path)
     
-    def _build_mpi_args(self, total_ranks: int, ranks_per_node: int, num_nodes: int = 1) -> list:
+    def _build_mpi_args(self, total_ranks: int, ranks_per_node: int) -> list:
         """
         Build minimal MPI arguments based on backend.
         
@@ -301,13 +250,6 @@ class MPICommandBuilder:
                 "--ppn", str(ranks_per_node)
             ]
         
-        elif backend == MPIBackend.SRUN:
-            return [
-                "-N", str(num_nodes),
-                "-n", str(total_ranks),
-                "--ntasks-per-node", str(ranks_per_node),
-            ]
-        
         return []
     
     def _build_mpi_extra(
@@ -332,81 +274,9 @@ class MPICommandBuilder:
                 extra.extend(["-H", hostlist])
             elif backend == MPIBackend.MPICH:
                 extra.extend(["-hosts", hostlist])
-            elif backend == MPIBackend.SRUN:
-                extra.extend(["--nodelist", hostlist])
-        
-        # Native SLURM GPU binding for srun.
-        #
-        # Sub-node GPU jobs:
-        #   pbx passes the actual assigned GPU IDs via --gpu-bind=map_gpu
-        #   so concurrent steps get non-overlapping GPUs. CPU isolation
-        #   uses --cpu-bind=mask_cpu with a hex bitmask computed from
-        #   pbx-assigned core IDs. --overlap allows concurrent steps.
-        #
-        # Full/multi-node GPU jobs:
-        #   All GPUs on assigned nodes are used, so --gpu-bind=map_gpu:0,1,...,N-1
-        #   maps each rank to its corresponding GPU.
-        is_subnode = self._is_subnode_srun(job_spec)
-
-        if backend == MPIBackend.SRUN and job_spec.is_gpu_job():
-            job_type = job_spec.detect_job_type(self.system_config)
-            gpus_per_node = getattr(self.system_config, "GPUS_PER_NODE", 0)
-
-            if job_type == "subnode_gpu":
-                if gpus_per_node > 0:
-                    extra.append(f"--gpus-per-node={gpus_per_node}")
-                extra.extend(self._build_srun_gpu_bind(assignment))
-            else:
-                # Full/multi-node: all GPUs on each node are used. Derive the
-                # binding from the assignment rather than recomputing it --
-                # `gpus_per_node // ranks_per_node` drops the remainder, so
-                # 6 GPUs across 4 ranks left GPUs 4 and 5 bound to no task
-                # while the job still held them.
-                if gpus_per_node > 0:
-                    extra.append(f"--gpus-per-node={gpus_per_node}")
-                    extra.extend(self._build_srun_gpu_bind(assignment))
-
-        # CPU binding: sub-node srun uses mask_cpu for isolation between
-        # concurrent steps; full/multi-node uses the configured method.
-        if is_subnode:
-            cores_per_rank = int(context["cores_per_rank"])
-            extra.extend(["--cpus-per-task", str(cores_per_rank)])
-            extra.extend(self._build_srun_mask_cpu(assignment))
-        else:
-            extra.extend(self._build_cpu_bind_flags(assignment, job_spec, job_path, context))
-
-        # srun --overlap: required when this inner srun runs inside an outer
-        # srun step (e.g., SrunLauncher-based system configs like
-        # perlmutter-gpu-srun, where the Parsl manager is itself an outer
-        # srun rank). Also enables sub-node packing (concurrent inner steps
-        # on the same node). Safe to always include — no-op when there's
-        # nothing to overlap with.
-        if self.config.backend == MPIBackend.SRUN:
-            extra.append("--overlap")
-
+        extra.extend(self._build_cpu_bind_flags(assignment, job_spec, job_path, context))
         return extra
 
-    def _is_subnode_srun(self, job_spec: 'JobResourceSpec') -> bool:
-        """Return True when this is a sub-node srun job."""
-        if self.config.backend != MPIBackend.SRUN:
-            return False
-
-        if hasattr(job_spec, "detect_job_type"):
-            job_type = job_spec.detect_job_type(self.system_config)
-            return job_type in {"subnode_cpu", "subnode_gpu"}
-
-        if getattr(job_spec, "num_nodes", 1) != 1:
-            return False
-
-        if job_spec.is_gpu_job():
-            gpus_per_node = getattr(self.system_config, "GPUS_PER_NODE", job_spec.ngpus)
-            return job_spec.ngpus < gpus_per_node
-
-        return getattr(job_spec, "node_occupancy", 1.0) < 1.0
-
-    # Keep old name as alias for backward compatibility in tests
-    _should_add_srun_exact = _is_subnode_srun
-    
     def _build_cpu_bind_flags(
         self,
         assignment: 'ResourceAssignment',
@@ -431,7 +301,7 @@ class MPICommandBuilder:
             return self._build_depth_binding(context)
 
         if method in ("cores", "threads"):
-            return self._build_srun_native_binding(method, context)
+            return ["--cpus-per-task", context["cores_per_rank"], f"--cpu-bind={method}"]
 
         logger.warning(f"Unknown cpu_bind_method: {method}, ignoring")
         return []
@@ -453,11 +323,6 @@ class MPICommandBuilder:
             rankfile_path = self._generate_rankfile_if_needed({})
             return ["--rankfile", rankfile_path]
         
-        elif backend == MPIBackend.SRUN:
-            # SRUN has no rankfile; the equivalent is a per-task CPU mask.
-            logger.info("SRUN doesn't support rankfile, using --cpu-bind=mask_cpu instead")
-            return self._build_list_binding(assignment, job_spec, job_path)
-        
         return []
     
     def _build_list_binding(
@@ -471,7 +336,7 @@ class MPICommandBuilder:
         
         if backend == MPIBackend.OPENMPI:
             # OpenMPI has no inline per-rank CPU binding flag (unlike MPICH's
-            # --cpu-bind list:... or SRUN's --cpu-bind=map_cpu:...). The only
+            # --cpu-bind list:...). The only
             # way to bind specific cores to specific ranks in OpenMPI is via a
             # rankfile. So for OpenMPI, "list" produces the same output as
             # "rankfile" — both generate a rankfile with per-rank slot entries.
@@ -494,15 +359,6 @@ class MPICommandBuilder:
                 return ["--cpu-bind", f"list:{':'.join(cpu_bind_list)}"]
             return []
         
-        elif backend == MPIBackend.SRUN:
-            # srun has no "list" binding: its only per-task CPU forms are
-            # map_cpu (ONE cpu id per task) and mask_cpu (one bitmask per
-            # task). This used to flatten every rank's whole core set into
-            # map_cpu, so SLURM read core 1 -- the second core of rank 0's
-            # block -- as rank 1's single CPU, piling every rank onto the
-            # first few cores and leaving the rest of the job's cores idle.
-            return self._build_srun_mask_cpu(assignment)
-        
         return []
     
     def _build_depth_binding(self, context: Dict[str, str]) -> list:
@@ -522,56 +378,7 @@ class MPICommandBuilder:
             # MPICH: use --cpu-bind depth --depth N
             return ["--cpu-bind", "depth", "--depth", str(depth)]
         
-        elif backend == MPIBackend.SRUN:
-            return ["--cpus-per-task", str(depth), "--cpu-bind=cores"]
-
         return []
-
-    def _build_srun_native_binding(self, method: str, context: Dict[str, str]) -> list:
-        """Build srun-native CPU binding flags (cores or threads)."""
-        cpus_per_task = int(context["cores_per_rank"])
-        return ["--cpus-per-task", str(cpus_per_task), f"--cpu-bind={method}"]
-
-    def _build_srun_mask_cpu(self, assignment: 'ResourceAssignment') -> list:
-        """Build --cpu-bind=mask_cpu for srun.
-
-        Computes a per-rank hex bitmask from pbx-assigned core IDs so
-        concurrent srun steps get non-overlapping CPU sets.
-        """
-        # srun(1) on mask_cpu: "The mapping is specified for a node and
-        # identical mapping is applied to the tasks on every node." So the
-        # list is indexed by local task id and node 0 is the whole map;
-        # appending every node's ranks would make it a multiple too long.
-        masks = []
-        for rank in assignment.get_ranks_for_node(0):
-            cores = assignment.get_cpu_assignments_for_rank(rank)
-            if cores:
-                masks.append(cores_to_hex_mask(cores))
-        if masks:
-            return [f"--cpu-bind=mask_cpu:{','.join(masks)}"]
-        return []
-
-    def _build_srun_gpu_bind(self, assignment: 'ResourceAssignment') -> list:
-        """Build --gpu-bind flags for srun. Uses map_gpu for 1 GPU per rank,
-        mask_gpu for multi-GPU per rank."""
-        # SLURM indexes the map by local task id, so it describes one node.
-        # Every node carries the same per-rank layout, so node 0 is the map;
-        # walking all nodes would repeat it once per node.
-        per_rank_gpus = []
-        for rank in assignment.get_ranks_for_node(0):
-            gpus = assignment.get_gpu_assignments_for_rank(rank)
-            if gpus:
-                per_rank_gpus.append(gpus)
-
-        if not per_rank_gpus:
-            return []
-
-        if all(len(g) == 1 for g in per_rank_gpus):
-            gpu_map = ",".join(str(g[0]) for g in per_rank_gpus)
-            return [f"--gpu-bind=map_gpu:{gpu_map}"]
-        else:
-            masks = [gpus_to_hex_mask(g) for g in per_rank_gpus]
-            return [f"--gpu-bind=mask_gpu:{','.join(masks)}"]
 
     def _apply_disable(self, flags: list) -> list:
         """Apply disable rules to remove flags."""
@@ -700,13 +507,6 @@ def build_single_rank_launcher(
     Per-backend command shape:
       MPICH   : mpiexec -n 1 --ppn 1 -hosts <host>
       OpenMPI : mpirun -np 1 -H <host>
-      SRUN    : srun --overlap --cpu-bind=none -N 1 -n 1 -w <host>
-                  --overlap: required so this inner srun coexists with the
-                    bash_app's own srun step on the same allocation/node.
-                  --cpu-bind=none: explicitly disable per-CPU binding so
-                    slurm.conf defaults don't try to acquire specific cores
-                    and conflict with the bash_app's mask_cpu binding.
-
     Args:
         mpi_config: MPI configuration (backend + use_short_hostnames consulted).
         assignment: Resource assignment from the resource manager (only the
@@ -722,9 +522,7 @@ def build_single_rank_launcher(
     first_host = hostnames[0]
     mpi_cmd = mpi_config.get_mpi_command()
 
-    if mpi_config.backend == MPIBackend.SRUN:
-        prefix = f"{mpi_cmd} --overlap --cpu-bind=none -N 1 -n 1 -w {first_host}"
-    elif mpi_config.backend == MPIBackend.MPICH:
+    if mpi_config.backend == MPIBackend.MPICH:
         prefix = f"{mpi_cmd} -n 1 --ppn 1 -hosts {first_host}"
     elif mpi_config.backend == MPIBackend.OPENMPI:
         prefix = f"{mpi_cmd} -np 1 -H {first_host}"

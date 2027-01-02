@@ -53,9 +53,8 @@ def distribute_cores(core_ids: List[int], num_ranks: int) -> List[List[int]]:
     jobs on the same node stay isolated from each other.
 
     This is the assignment. Whether a launcher can express a set depends on
-    its cpu_bind_method -- rankfile, list and srun's mask_cpu can, while
-    depth/cores/threads carry one number and end up pinning one core per
-    rank. See resource_manager/README.md.
+    its cpu_bind_method: rankfile and list can, while depth carries one
+    number per rank. See resource_manager/README.md.
     """
     if not core_ids or num_ranks <= 0:
         return [[] for _ in range(max(0, num_ranks))]

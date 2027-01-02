@@ -194,118 +194,7 @@ class TestMPICommandBuilder:
         assert "-np 8" in command
         assert "ppr:8:node" in command
 
-    # --- SRUN backend tests (--ntasks-per-node) ---
-
-    def test_build_srun_single_node_gpu(self):
-        """SRUN single-node GPU: assert -n N and --ntasks-per-node N."""
-        self.mock_job_spec.is_gpu_job.return_value = True
-        self.mock_job_spec.ngpus = 4
-        self.mock_job_spec.ranks_per_node = 4
-        self.mock_job_spec.num_nodes = 1
-        self.mock_job_spec.get_total_ranks.return_value = 4
-
-        config = MPIConfig(backend=MPIBackend.SRUN)
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "-n 4" in command
-        assert "--ntasks-per-node 4" in command
-
-    def test_build_srun_multinode_gpu(self):
-        """SRUN multi-node GPU: assert correct per-node ntasks value."""
-        self.mock_job_spec.is_gpu_job.return_value = True
-        self.mock_job_spec.ngpus = 1200
-        self.mock_job_spec.ranks_per_node = 12
-        self.mock_job_spec.num_nodes = 100
-        self.mock_job_spec.get_total_ranks.return_value = 1200
-        self.mock_assignment.hostnames = [f"node{i}" for i in range(100)]
-
-        config = MPIConfig(backend=MPIBackend.SRUN)
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "-n 1200" in command
-        assert "--ntasks-per-node 12" in command
-        assert "--ntasks-per-node 1200" not in command
-
     # --- SRUN GPU gres tests ---
-
-    def test_srun_subnode_gpu_job_native_flags(self):
-        """SRUN sub-node GPU: map_gpu with pbx IDs, mask_cpu, --overlap."""
-        self.mock_job_spec.is_gpu_job.return_value = True
-        self.mock_job_spec.ngpus = 2
-        self.mock_job_spec.ranks_per_node = 2
-        self.mock_job_spec.num_nodes = 1
-        self.mock_job_spec.get_total_ranks.return_value = 2
-        self.mock_job_spec.detect_job_type.return_value = "subnode_gpu"
-
-        config = MPIConfig(backend=MPIBackend.SRUN)
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "--gpu-bind=map_gpu:" in command
-        assert "--cpu-bind=mask_cpu:" in command
-        assert "--overlap" in command
-        assert "--exact" not in command
-        assert "--gpus-per-task" not in command
-        assert "--mem-per-gpu" not in command
-
-    def test_srun_fullnode_gpu_job_native_flags(self):
-        """SRUN full-node GPU: --gpus-per-node and --gpu-bind=map_gpu:0,1,2,3."""
-        self.mock_job_spec.is_gpu_job.return_value = True
-        self.mock_job_spec.ngpus = 4
-        self.mock_job_spec.ranks_per_node = 4
-        self.mock_job_spec.num_nodes = 1
-        self.mock_job_spec.get_total_ranks.return_value = 4
-        self.mock_job_spec.detect_job_type.return_value = "fullnode_gpu"
-        # The srun gpu-bind map is read from the assignment, so the mock has
-        # to describe a real one: 4 ranks on the node, one GPU each.
-        self.mock_assignment.get_ranks_for_node.return_value = [0, 1, 2, 3]
-        self.mock_assignment.get_gpu_assignments_for_rank.side_effect = lambda r: [r]
-
-        config = MPIConfig(backend=MPIBackend.SRUN, cpu_bind_method="cores")
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "--gpus-per-node=4" in command
-        assert "--gpu-bind=map_gpu:0,1,2,3" in command
-        assert "--overlap" in command
-        assert "--gpus-per-task" not in command
-        assert "-N 1" in command
-
-    def test_srun_multinode_gpu_job_native_flags(self):
-        """SRUN multi-node GPU: --gpus-per-node and --gpu-bind=map_gpu:0,1,2,3."""
-        self.mock_job_spec.is_gpu_job.return_value = True
-        self.mock_job_spec.ngpus = 8
-        self.mock_job_spec.ranks_per_node = 4
-        self.mock_job_spec.num_nodes = 2
-        self.mock_job_spec.get_total_ranks.return_value = 8
-        self.mock_job_spec.detect_job_type.return_value = "multinode_gpu"
-        # The srun gpu-bind map is read from the assignment, so the mock has
-        # to describe a real one: 4 ranks on the node, one GPU each.
-        self.mock_assignment.get_ranks_for_node.return_value = [0, 1, 2, 3]
-        self.mock_assignment.get_gpu_assignments_for_rank.side_effect = lambda r: [r]
-
-        config = MPIConfig(backend=MPIBackend.SRUN, cpu_bind_method="cores")
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "--gpus-per-node=4" in command
-        assert "--gpu-bind=map_gpu:0,1,2,3" in command
-        assert "--overlap" in command
-        assert "-N 2" in command
-
-    def test_srun_cpu_job_no_gpu_flags(self):
-        """SRUN CPU job: no GPU-related flags."""
-        self.mock_job_spec.is_gpu_job.return_value = False
-
-        config = MPIConfig(backend=MPIBackend.SRUN)
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "--gpu-bind" not in command
-        assert "--gpus-per-node" not in command
-        assert "--gpus-per-task" not in command
 
     def test_openmpi_gpu_job_no_slurm_gpu_flags(self):
         """OpenMPI GPU job: no SLURM GPU flags."""
@@ -338,14 +227,6 @@ class TestMPICommandBuilder:
         command = builder.build_command(self.mock_assignment, self.mock_job_spec)
 
         assert "-H node1,node2" in command
-
-    def test_hostlist_srun(self):
-        """SRUN with use_hostlist=True: assert --nodelist node1,node2."""
-        config = MPIConfig(backend=MPIBackend.SRUN, use_hostlist=True)
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "--nodelist node1,node2" in command
 
     def test_short_hostnames(self):
         """With use_short_hostnames=True: assert domain stripped."""
@@ -416,24 +297,6 @@ class TestMPICommandBuilder:
         assert "--map-by core:PE=" in command
         assert "--bind-to core" in command
 
-    def test_cpu_bind_cores_srun(self):
-        """SRUN cores binding: --cpus-per-task N --cpu-bind=cores."""
-        config = MPIConfig(backend=MPIBackend.SRUN, cpu_bind_method="cores")
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "--cpus-per-task" in command
-        assert "--cpu-bind=cores" in command
-
-    def test_cpu_bind_threads_srun(self):
-        """SRUN threads binding: --cpus-per-task N --cpu-bind=threads."""
-        config = MPIConfig(backend=MPIBackend.SRUN, cpu_bind_method="threads")
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "--cpus-per-task" in command
-        assert "--cpu-bind=threads" in command
-
     # --- GPU wrapper tests ---
 
     @patch('parslbox.resource_manager.mpi_command_builder.generate_mpich_gpu_wrapper')
@@ -478,22 +341,6 @@ class TestMPICommandBuilder:
         command = builder.build_command(self.mock_assignment, self.mock_job_spec)
 
         assert "wrapper" not in command
-
-    def test_srun_skips_gpu_wrapper(self):
-        """SRUN backend skips GPU wrapper — uses native SLURM GPU binding."""
-        self.mock_job_spec.is_gpu_job.return_value = True
-        self.mock_job_spec.ngpus = 4
-        self.mock_job_spec.ranks_per_node = 4
-        self.mock_job_spec.num_nodes = 1
-        self.mock_job_spec.get_total_ranks.return_value = 4
-        self.mock_job_spec.detect_job_type.return_value = "fullnode_gpu"
-
-        config = MPIConfig(backend=MPIBackend.SRUN, use_gpu_wrapper=True)
-        builder = MPICommandBuilder(config, self.mock_system_config)
-        command = builder.build_command(self.mock_assignment, self.mock_job_spec)
-
-        assert "wrapper" not in command
-        assert "--gpus-per-node=4" in command
 
     # --- Disable/Add override tests ---
 
@@ -615,15 +462,6 @@ class TestBuildMPICommandFunction:
 
         assert "PBX_MPIRUN_PREFIX" in result
         assert result["PBX_MPIRUN_PREFIX"] == result["PBX_MPI_PREFIX"]
-
-    def test_srun_key_name(self):
-        """Returns PBX_SRUN_PREFIX for SRUN backend."""
-        config = MPIConfig(backend=MPIBackend.SRUN)
-        result = build_mpi_command(config, self.mock_system_config, self.mock_assignment, self.mock_job_spec)
-
-        assert "PBX_SRUN_PREFIX" in result
-        assert result["PBX_SRUN_PREFIX"] == result["PBX_MPI_PREFIX"]
-
 
 class TestIntegrationScenarios:
     """Real-world integration scenarios."""

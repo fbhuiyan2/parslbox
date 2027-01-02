@@ -19,7 +19,8 @@ import yaml
 from analyze import analyze, save_report
 
 HERE = Path(__file__).resolve().parent
-SITES = {'kestrel': 'kestrel-gpu', 'perlmutter': 'perlmutter-gpu'}
+SITES = {'kestrel': 'kestrel-gpu', 'kestrel-cpu': 'kestrel-cpu',
+         'perlmutter': 'perlmutter-gpu', 'perlmutter-cpu': 'perlmutter-cpu'}
 TAG = 'slurm-mixed-smoke'
 NODES, MINUTES, MEMORY_MIB = 2, 20, 32768
 LAMMPS_INPUT = '''units lj
@@ -62,28 +63,34 @@ def name(value):
 def make_plan(args):
     from parslbox.commands.helpers.submit_helpers import ValidationError, summarize_python_env_setup
     from parslbox.resource_manager.mpi_config import load_mpi_config
-    from parslbox.resource_manager.slurm_steps import StepPlan, StepShape, select_step_settings
+    from parslbox.resource_manager.slurm_steps import StepPlan, StepShape, uses_slurm_steps
     from parslbox.system_configs.loader import get_system_config
 
     source_system = SITES[args.site]
-    distributed = getattr(args, 'distributed_workers', False)
-    if distributed and args.site != 'perlmutter':
-        raise ValueError('--distributed-workers is currently supported only on Perlmutter.')
-    system = 'perlmutter-gpu-srun' if distributed else source_system
-    if args.site == 'kestrel' and not args.partition:
-        raise ValueError('Kestrel requires --partition (e.g. gpu-h100s if your account permits it).')
+    base_hardware = get_system_config(source_system)
+    simple = getattr(args, 'simple_workers', False)
+    if simple and not getattr(base_hardware, 'SLURM_DISTRIBUTED_WORKERS', False):
+        raise ValueError(f'{source_system} already uses batch-local workers; omit --simple-workers.')
+    system = f'{source_system}-simple' if simple else source_system
+    hardware = get_system_config(system)
+    distributed = getattr(hardware, 'SLURM_DISTRIBUTED_WORKERS', False)
+    gpus = hardware.GPUS_PER_NODE
+    cpus = hardware.CORES_PER_NODE - len(getattr(hardware, 'EXCLUDE_CORES', None) or [])
+    if args.site.startswith('kestrel') and not args.partition:
+        example = 'gpu-h100s' if gpus else 'a full-node CPU partition permitted for your account'
+        raise ValueError(f'Kestrel requires --partition (e.g. {example}).')
     if args.qos == 'shared' or (args.partition or '').startswith('shared'):
-        raise ValueError('Choose a partition/QoS that permits two full GPU nodes, not shared.')
-    qos = args.qos or ('regular' if args.site == 'perlmutter' else None)
+        raise ValueError('Choose a partition/QoS that permits two full nodes, not shared.')
+    qos = args.qos or ('regular' if args.site.startswith('perlmutter') else None)
     config = yaml.safe_load(args.config.read_text())
-    if distributed and isinstance(config, dict) and isinstance(config.get(source_system), dict):
+    if simple and isinstance(config, dict) and isinstance(config.get(source_system), dict):
         config.setdefault(system, deepcopy(config[source_system]))
         for app in ('python', 'lammps-kk', 'lammps'):
             profiles = config.get(app, {})
             if source_system in profiles:
                 profiles.setdefault(system, deepcopy(profiles[source_system]))
     if not isinstance(config, dict) or not isinstance(config.get(system), dict):
-        raise ValueError(f'The input config must contain {system} or the matching base profile.')
+        raise ValueError(f'The input config must contain {system} or the matching base profile for --simple-workers.')
     profile = config[system]
     try:
         setup = summarize_python_env_setup(profile.get('pbx_python_env_setup'), system)
@@ -103,7 +110,8 @@ def make_plan(args):
             raise ValueError('Custom Slurm template uses {queue}; supply --partition explicitly.')
     config['python'] = {system: dict(config.get('python', {}).get(system) or {})}
     config['python'][system].pop('slurm_step_memory_mib', None)
-    app = args.lammps_app or next((app for app in ('lammps-kk', 'lammps')
+    app_order = ('lammps-kk', 'lammps') if gpus else ('lammps', 'lammps-kk')
+    app = args.lammps_app or next((app for app in app_order
                                    if config.get(app, {}).get(system, {}).get('executable_path')), None)
     if not app:
         raise ValueError(f'Configure lammps-kk or lammps for {system} in the input YAML.')
@@ -118,27 +126,19 @@ def make_plan(args):
     lammps.pop('slurm_step_memory_mib', None)
     config[app] = {system: lammps}
     config['custom_apps'] = {}  # Only the two built-in apps are used by this copy.
-    hardware = get_system_config(system)
-    cpus = hardware.CORES_PER_NODE - len(getattr(hardware, 'EXCLUDE_CORES', None) or [])
-    gpus = hardware.GPUS_PER_NODE
-    if args.site == 'perlmutter':
-        # Exercise the upgrade path: no mode switch in the effective config.
-        profile.pop('slurm_steps', None)
-    else:
-        profile['slurm_steps'] = {'mode': 'managed-v1', 'cpu_bind': 'threads'}
-    options = [f'#SBATCH --cpus-per-task={cpus}', '#SBATCH --ntasks-per-node=1',
-               f'#SBATCH --gpus-per-node={gpus}', f'#SBATCH --mem={MEMORY_MIB}M']
-    if args.site == 'perlmutter':
-        options.append('#SBATCH --constraint=gpu')
+    options = [f'#SBATCH --cpus-per-task={cpus}', '#SBATCH --ntasks-per-node=1', f'#SBATCH --mem={MEMORY_MIB}M']
+    if gpus:
+        options.append(f'#SBATCH --gpus-per-node={gpus}')
+    if args.site.startswith('perlmutter'):
+        options.append(f'#SBATCH --constraint={"gpu" if gpus else "cpu"}')
     if qos:
         options.append(f'#SBATCH --qos={qos}')
     profile['sched_opts'] = '\n'.join(options)
     mpi_configs = {kind: load_mpi_config(system, kind, hardware, config) for kind in ('python', app)}
-    settings = select_step_settings(hardware, config, mpi_configs)
-    if not settings:
-        raise ValueError('The campaign requires the corrected native srun engine.')
+    if not uses_slurm_steps(hardware, mpi_configs):
+        raise ValueError('The campaign requires native srun for both applications.')
     for mpi in mpi_configs.values():
-        StepPlan(StepShape(1, 1, 1, 0, False), ('preview',), 1, 'preview').command(settings, mpi)
+        StepPlan(StepShape(1, 1, 1, 0, False), ('preview',), 1, 'preview').command(mpi)
 
     jobs = []
 
@@ -154,12 +154,19 @@ def make_plan(args):
 
     add('python-sub-cpu', 'python', ranks=4, occupancy=0.25)
     add('lammps-sub-cpu', 'lammps', ranks=4, occupancy=0.25)
-    add('python-sub-gpu', 'python', ranks=1, ngpus=1)
-    add('lammps-sub-gpu', 'lammps', ranks=1, ngpus=1)
-    add('python-full-cpu', 'python', ranks=16, occupancy=1.0)
-    add('lammps-full-gpu', 'lammps', ranks=gpus, ngpus=gpus)
-    add('python-two-node-gpu', 'python', ranks=gpus, nnodes=NODES, ngpus=NODES * gpus)
-    add('lammps-two-node-gpu', 'lammps', ranks=gpus, nnodes=NODES, ngpus=NODES * gpus)
+    if gpus:
+        add('python-sub-gpu', 'python', ranks=1, ngpus=1)
+        add('lammps-sub-gpu', 'lammps', ranks=1, ngpus=1)
+        add('python-full-cpu', 'python', ranks=16, occupancy=1.0)
+        add('lammps-full-gpu', 'lammps', ranks=gpus, ngpus=gpus)
+        add('python-two-node-gpu', 'python', ranks=gpus, nnodes=NODES, ngpus=NODES * gpus)
+        add('lammps-two-node-gpu', 'lammps', ranks=gpus, nnodes=NODES, ngpus=NODES * gpus)
+    else:
+        # Eight divides both CPU profiles so each full-node step requests all CPUs.
+        for workload in ('python', 'lammps'):
+            add(f'{workload}-full-cpu', workload, ranks=8, occupancy=1.0)
+        for workload in ('python', 'lammps'):
+            add(f'{workload}-two-node-cpu', workload, ranks=8, nnodes=NODES, occupancy=1.0)
 
     import parslbox
     package = Path(parslbox.__file__).resolve().parent
@@ -295,8 +302,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True, help='Fresh output directory on compute-visible storage')
     parser.add_argument('--site', choices=SITES)
-    parser.add_argument('--distributed-workers', action='store_true',
-                        help='Test Perlmutter with one Parsl manager per compute node')
+    parser.add_argument('--simple-workers', action='store_true',
+                        help='Select the batch-local -simple profile when one exists')
     parser.add_argument('--config', type=Path, help='Working site config.yaml (read-only input, not a database)')
     parser.add_argument('--account', type=name)
     parser.add_argument('--partition', type=name, help='Required on Kestrel; optional on Perlmutter')

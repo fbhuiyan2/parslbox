@@ -12,9 +12,8 @@ logger = logging.getLogger(__name__)
 
 
 class SlurmAdmission:
-    def __init__(self, grant, settings, system, job_tracker, *, query=query_slurm):
+    def __init__(self, grant, system, job_tracker, *, query=query_slurm):
         self.grant = grant
-        self.settings = settings
         self.system = system
         self.job_tracker = job_tracker
         self.query = query
@@ -63,7 +62,6 @@ class SlurmAdmission:
         job_id = job['job_id']
         if override is not None and (type(override) is not int or override < 1):
             raise ValueError('slurm_step_memory_mib must be a positive integer')
-        override = self.settings.step_memory_mib if override is None else override
         plan = self._plan(job, override)
         if plan is None:
             if job_id not in self._reported and self._plan(job, override, idle=True) is None:

@@ -1,16 +1,14 @@
 """Native Slurm step planning. The ledger never assigns Linux CPU or GPU IDs."""
 
-import json
 import os
 import re
 import shlex
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
 
-MODE = 'managed-v1'
 # srun reads these from the batch shell as defaults. Retain allocation identity,
 # site MPI selection, and the user's application environment.
 _STEP_DEFAULTS = '''SLURM_OVERLAP SLURM_EXCLUSIVE SLURM_EXACT SLURM_NTASKS SLURM_EXTERNAL_LAUNCHER
@@ -27,107 +25,68 @@ SRUN_CPUS_PER_TASK SRUN_OVERLAP SRUN_EXCLUSIVE SRUN_EXPORT_ENV'''.split()
 _GPU_ENV = ('CUDA_VISIBLE_DEVICES', 'ROCR_VISIBLE_DEVICES', 'HIP_VISIBLE_DEVICES',
             'ZE_AFFINITY_MASK', 'GPU_DEVICE_ORDINAL', 'ONEAPI_DEVICE_SELECTOR')
 _NAME = r'[A-Za-z0-9_.-]+'
+_RUNNER_MEMORY_MIB = 2048
+_WORKER_LIMIT = 8
 _OUTER_STEP_STATE = '''SLURM_STEP_ID SLURM_STEPID SLURM_STEP_NODELIST SLURM_STEP_NUM_NODES
 SLURM_STEP_NUM_TASKS SLURM_STEP_TASKS_PER_NODE SLURM_STEP_GPUS SLURM_PROCID SLURM_LOCALID
 SLURM_NODEID SLURM_GTIDS SLURM_MPI_TYPE SLINGSHOT_SVC_IDS SLINGSHOT_VNIS SLINGSHOT_DEVICES
 SLINGSHOT_TCS PMI_RANK PMI_SIZE PMI_FD PMI_PORT PMIX_RANK PMIX_NAMESPACE'''.split()
 
 
-def managed_worker_config(system, settings, grant, njobs, run_dir, retries):
-    from parsl.config import Config
-    from parsl.executors import HighThroughputExecutor
+def slurm_worker_provider(system, nodes):
+    """Place workers independently of the application launcher."""
     from parsl.launchers import SimpleLauncher, SrunLauncher
     from parsl.providers import LocalProvider
 
-    distributed = getattr(system, 'MANAGED_SLURM_DISTRIBUTED_WORKERS', False)
-    nodes = len(grant.hosts) if distributed else 1
+    distributed = getattr(system, 'SLURM_DISTRIBUTED_WORKERS', False)
     if distributed:
-        # Only the outer manager step overlaps. Slurm does not debit an overlap
-        # step from the CPU/RAM available to exact application steps.
+        # Only the outer manager step overlaps. It must not claim GPUs or
+        # debit CPU/RAM from the exact application steps.
         launcher = SrunLauncher(overrides='--overlap --exact --ntasks-per-node=1 --cpus-per-task=1 '
                                            '--cpu-bind=none --gres=none --mem=0 --mpi=none --export=ALL '
                                            '--kill-on-bad-exit=1 --job-name=pbx-workers')
-        # Parsl's launcher itself reads the allocation-wide SLURM_JOB_NUM_NODES.
+        # Parsl reads the allocation-wide SLURM_JOB_NUM_NODES.
         worker_init = 'unset ' + ' '.join([*_STEP_DEFAULTS, *_GPU_ENV])
-        worker_cap = min(settings.worker_limit, (njobs + nodes - 1) // nodes, min(h.cpus for h in grant.hosts))
     else:
         launcher = SimpleLauncher()
         worker_init = ''
-        worker_cap = min(njobs, settings.worker_limit, sum(h.cpus for h in grant.hosts))
+    return LocalProvider(init_blocks=1, max_blocks=1, nodes_per_block=nodes if distributed else 1,
+                         launcher=launcher, worker_init=worker_init)
+
+
+def managed_worker_config(system, grant, njobs, run_dir, retries):
+    from parsl.config import Config
+    from parsl.executors import HighThroughputExecutor
+
+    nodes = len(grant.hosts)
+    provider = slurm_worker_provider(system, nodes)
+    if getattr(system, 'SLURM_DISTRIBUTED_WORKERS', False):
+        worker_cap = min(_WORKER_LIMIT, (njobs + nodes - 1) // nodes, min(h.cpus for h in grant.hosts))
+    else:
+        worker_cap = min(njobs, _WORKER_LIMIT, sum(h.cpus for h in grant.hosts))
     return Config(executors=[HighThroughputExecutor(
         label='htex_slurm_managed', max_workers_per_node=worker_cap,
-        cores_per_worker=0.01, prefetch_capacity=0,
-        provider=LocalProvider(init_blocks=1, max_blocks=1, nodes_per_block=nodes,
-                               launcher=launcher, worker_init=worker_init),
+        cores_per_worker=0.01, prefetch_capacity=0, provider=provider,
     )], run_dir=str(run_dir), retries=retries)
 
 
-@dataclass(frozen=True)
-class StepSettings:
-    mode: str = MODE
-    runner_memory_mib: int = 2048
-    step_memory_mib: int | None = None
-    cpu_bind: str = 'threads'
-    worker_limit: int = 8
-
-    def __post_init__(self):
-        if self.mode != MODE:
-            raise ValueError(f'Unknown Slurm step mode: {self.mode!r}')
-        if type(self.runner_memory_mib) is not int or self.runner_memory_mib < 0:
-            raise ValueError('runner_memory_mib must be a non-negative integer')
-        if self.step_memory_mib is not None and (type(self.step_memory_mib) is not int or self.step_memory_mib < 1):
-            raise ValueError('step_memory_mib must be a positive integer')
-        if type(self.worker_limit) is not int or self.worker_limit < 1:
-            raise ValueError('worker_limit must be a positive integer')
-        if self.cpu_bind not in ('cores', 'threads'):
-            raise ValueError('managed Slurm cpu_bind must be cores or threads')
-
-    @classmethod
-    def from_config(cls, system):
-        data = system.get('slurm_steps')
-        if data is None or data == {'mode': 'legacy'}:
-            return None
-        if not isinstance(data, dict) or 'mode' not in data:
-            raise ValueError('slurm_steps must have mode: managed-v1 or mode: legacy')
-        try:
-            return cls(**data)
-        except TypeError as exc:
-            raise ValueError(f'Invalid slurm_steps settings: {exc}') from exc
-
-    @classmethod
-    def deserialize(cls, value):
-        settings = cls.from_config({'slurm_steps': json.loads(value)})
-        if settings is None:
-            raise ValueError('Expected pinned managed Slurm settings')
-        return settings
-
-    def serialize(self):
-        return json.dumps(asdict(self), separators=(',', ':'))
-
-
-LEGACY = 'legacy'
-
-
-def select_step_settings(system, config, mpi_configs):
-    """Choose one application engine for the selected Slurm batch or preview."""
-    if system.SCHEDULER != 'SLURM':
-        return None
-    profile = config.get(system.SYSTEM_NAME, {})
-    settings = StepSettings.from_config(profile)
-    automatic = 'slurm_steps' not in profile and getattr(system, 'MANAGED_SLURM_DEFAULT', False)
-    if not settings and not automatic:
-        return None
+def uses_slurm_steps(system, mpi_configs):
+    """Use exact Slurm steps for every native srun app batch."""
     native = {app for app, mpi in mpi_configs.items() if native_slurm_app(app, mpi)}
+    if not native:
+        return False
+    if system.SCHEDULER != 'SLURM':
+        raise ValueError('The srun backend requires a Slurm allocation')
     other = set(mpi_configs) - native
-    if other and (settings or native):
+    if other:
         names = ', '.join(sorted(other))
-        raise ValueError(f'Managed Slurm cannot mix native srun with other launchers or ORCA ({names}). '
+        raise ValueError(f'Slurm batches cannot mix native srun with other launchers or ORCA ({names}). '
                          'Submit or preview the apps separately using the app filter.')
-    return settings or (StepSettings() if native else None)
+    return True
 
 
 def native_slurm_app(app, mpi):
-    return mpi.backend.value == 'srun' and app != 'orca'
+    return app != 'orca' and mpi.backend.value == 'srun'
 
 
 @dataclass(frozen=True)
@@ -198,7 +157,7 @@ def _job_memory_limit(job_id):
         return None
 
 
-def read_grant(settings, env=None, query=query_slurm):
+def read_grant(env=None, query=query_slurm):
     """Read a live allocation, refusing to substitute installed resources."""
     env = os.environ if env is None else env
     try:
@@ -242,7 +201,7 @@ def read_grant(settings, env=None, query=query_slurm):
             raise ValueError('Slurm did not report grants for exactly the allocated hosts')
         cap = _job_memory_limit(job_id)
         grants = tuple(HostGrant(host, cpus, per_host[host][1], per_host[host][0],
-                                 settings.runner_memory_mib if host == batch_host else 0,
+                                 _RUNNER_MEMORY_MIB if host == batch_host else 0,
                                  cap if host == batch_host else None)
                        for host, cpus in zip(names, counts, strict=True))
         return SlurmGrant(job_id, grants, types[0] if types else '')
@@ -310,7 +269,7 @@ class StepPlan:
         return (f'{", ".join(self.hosts)}: {self.shape.cpus} CPUs, '
                 f'{self.shape.gpus_per_node} GPUs, {self.memory_mib} MiB per host')
 
-    def command(self, settings, mpi, job_options='', *, hook=False, from_worker_step=False):
+    def command(self, mpi, job_options='', *, hook=False, from_worker_step=False):
         """Render the same request for previews and runtime (without guessing live RAM)."""
         if mpi.backend.value != 'srun' or mpi.use_gpu_wrapper or mpi.disable:
             raise ValueError('Managed Slurm requires native srun, without MPI wrappers or disable rules')
@@ -324,7 +283,7 @@ class StepPlan:
                 f'--nodes={1 if hook else self.shape.nodes}', '--nodelist=' + ','.join(self.hosts[:1] if hook else self.hosts),
                 f'--ntasks={1 if hook else self.shape.ranks * self.shape.nodes}',
                 f'--ntasks-per-node={1 if hook else self.shape.ranks}',
-                f'--cpus-per-task={1 if hook else self.shape.cpus_per_rank}', f'--cpu-bind={settings.cpu_bind}',
+                f'--cpus-per-task={1 if hook else self.shape.cpus_per_rank}', '--cpu-bind=threads',
                 f'--mem={self.memory_mib if self.memory_mib is not None else "<grant-dependent>"}']
         if hook or not self.shape.gpus_per_node:
             args.append('--gres=none')

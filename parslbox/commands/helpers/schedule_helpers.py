@@ -64,7 +64,7 @@ class SchedulerContext:
     full_yaml_config: dict = field(default_factory=dict)
     local_run: object = None
     local_launch: object = None
-    slurm_steps: object = None
+    slurm_steps: bool = False
     deferred_launcher_apps: set[str] = field(default_factory=set)
 
     def remaining_walltime(self) -> float:
@@ -121,11 +121,10 @@ def _ensure_app_loaded(app_name: str, ctx: SchedulerContext) -> bool:
             system_config_class=ctx.system_config,
             yaml_config=ctx.full_yaml_config,
         )
-        from parslbox.resource_manager.slurm_steps import native_slurm_app, select_step_settings
+        from parslbox.resource_manager.slurm_steps import native_slurm_app
 
-        incompatible = (not native_slurm_app(app_name, mpi) if ctx.slurm_steps else
-                        getattr(ctx.system_config, 'MANAGED_SLURM_DEFAULT', False) and
-                        select_step_settings(ctx.system_config, ctx.full_yaml_config, {app_name: mpi}) is not None)
+        incompatible = (ctx.scheduler == 'SLURM' and
+                        native_slurm_app(app_name, mpi) != ctx.slurm_steps)
         if incompatible:
             ctx.deferred_launcher_apps.add(app_name)
             logger.warning('Leaving %s jobs queued: launcher does not match this batch. Submit separately.', app_name)
@@ -183,8 +182,8 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
         elif ctx.slurm_steps:
             mpi = ctx.mpi_configs[app_name]
             prefix = assignment.command(
-                ctx.slurm_steps, mpi, job.get('mpi_opts'),
-                from_worker_step=getattr(ctx.system_config, 'MANAGED_SLURM_DISTRIBUTED_WORKERS', False),
+                mpi, job.get('mpi_opts'),
+                from_worker_step=getattr(ctx.system_config, 'SLURM_DISTRIBUTED_WORKERS', False),
             )
             mpi_commands = {
                 'PBX_MPI_PREFIX': prefix, 'PBX_SRUN_PREFIX': prefix,
@@ -197,11 +196,13 @@ def create_parsl_future(job: dict, ctx: SchedulerContext, is_restart: bool) -> b
             }
             if app_instance.RUN_HOOKS_ON_COMPUTE:
                 mpi_commands['PBX_SINGLE_RANK_LAUNCHER'] = assignment.command(
-                    ctx.slurm_steps, mpi, hook=True)
+                    mpi, hook=True,
+                    from_worker_step=getattr(ctx.system_config, 'SLURM_DISTRIBUTED_WORKERS', False),
+                )
             logger.info('Job %s: managed Slurm application prefix: %s', job_id, prefix)
         else:
             mpi_config = ctx.mpi_configs[app_name]
-            mpi_commands = build_mpi_command(
+            mpi_commands = {} if app_name == 'orca' else build_mpi_command(
                 mpi_config=mpi_config,
                 system_config=ctx.system_config,
                 assignment=assignment,

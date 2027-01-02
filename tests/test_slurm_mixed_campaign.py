@@ -42,7 +42,8 @@ def make_evidence(kit, root, batch, *, collide=False, wrong_lammps_size=False, s
     plan = json.loads((root / 'campaign.json').read_text())
     (root / 'run').mkdir(exist_ok=True)
     kit.write_json(root / 'run' / 'slurm_grant.json', {
-        'job_id': batch, 'hosts': [{'host': h, 'cpus': 128, 'gpus': 4, 'memory_mib': 32768}
+        'job_id': batch, 'hosts': [{'host': h, 'cpus': plan['cpus_per_node'],
+                                   'gpus': plan['gpus_per_node'], 'memory_mib': 32768}
                                   for h in ('n1', 'n2')]})
     for index, job in enumerate(plan['jobs']):
         path = root / job['name']
@@ -100,13 +101,19 @@ def make_worker_evidence(kit, root, plan, failure):
             rank_file.write_text(json.dumps(rank))
 
 
-@pytest.mark.parametrize('site,partition,qos', [('kestrel', 'gpu-h100s', None), ('perlmutter', None, 'regular')])
-def test_registers_fresh_both_apps_and_analysis(kit, tmp_path, site, partition, qos):
+@pytest.mark.parametrize('site,partition,qos,simple', [
+    ('kestrel', 'gpu-h100s', None, False), ('perlmutter', None, 'regular', False),
+    ('kestrel-cpu', 'test-cpu', None, False), ('kestrel-cpu', 'test-cpu', None, True),
+    ('perlmutter-cpu', None, 'regular', False), ('perlmutter', None, 'regular', True),
+    ('perlmutter-cpu', None, 'regular', True),
+])
+def test_registers_fresh_both_apps_and_analysis(kit, tmp_path, site, partition, qos, simple):
     config = config_file(tmp_path, kit.SITES[site])
     old = config.read_bytes()
     root = tmp_path / 'fresh'
     plan, effective, exe = kit.make_plan(SimpleNamespace(site=site, partition=partition, qos=None,
-                                                         account='proj', config=config, lammps_app=None))
+                                                         account='proj', config=config, lammps_app=None,
+                                                         simple_workers=simple))
     assert not root.exists()
     kit.register(root, plan, effective, exe)
     assert config.read_bytes() == old
@@ -115,23 +122,30 @@ def test_registers_fresh_both_apps_and_analysis(kit, tmp_path, site, partition, 
     slurm = effective['schedulers']['slurm']['template']
     assert ('--partition=' in slurm) == bool(partition)
     rows = kit.pbx(root).list_jobs()
-    assert len(rows) == 9
+    assert len(rows) == (9 if plan['gpus_per_node'] else 7)
+    assert plan['system'] == kit.SITES[site] + ('-simple' if simple else '')
+    assert plan['distributed_workers'] == (not simple and site != 'kestrel')
+    assert not any('slurm_steps' in effective[p] for p in (plan['system'], kit.SITES[site]))
+    assert ('--gpus-per-node' in effective[plan['system']]['sched_opts']) == bool(plan['gpus_per_node'])
     assert {r['app'] for r in rows} == {'lammps-kk', 'python'}
     analysis = rows[-1]
     assert analysis['in_file'] == 'analyze.py'
     assert list(map(int, json.loads(analysis['parents']))) == [r['job_id'] for r in rows[:-1]]
-    assert sum(r['num_nodes'] == 2 and r['ngpus'] == 8 for r in rows) == 2
+    assert sum(r['num_nodes'] == 2 and r['ngpus'] == plan['gpus_per_node'] * 2 for r in rows) == 2
     assert all((root / 'kit' / f).is_file() for f in plan['kit_sha256'])
     with pytest.raises(FileExistsError):
         kit.register(root, plan, effective, exe)
 
 
 @pytest.mark.parametrize('failure', [None, 'collide', 'mpi', 'serial', 'no-analysis', 'no-grant',
-                                     'distributed', 'worker-missing', 'worker-gpu', 'worker-memory'])
+                                     'distributed', 'worker-missing', 'worker-gpu', 'worker-memory',
+                                     'cpu', 'cpu-serial'])
 def test_one_command_one_submit_and_final_report(kit, tmp_path, monkeypatch, failure):
     root = tmp_path / 'run-mixed'
-    distributed = failure == 'distributed' or (failure or '').startswith('worker-')
-    cfg = config_file(tmp_path, 'perlmutter-gpu' if distributed else 'kestrel-gpu')
+    cpu = failure in ('cpu', 'cpu-serial')
+    distributed = cpu or failure == 'distributed' or (failure or '').startswith('worker-')
+    profile = 'kestrel-cpu' if cpu else 'perlmutter-gpu' if distributed else 'kestrel-gpu'
+    cfg = config_file(tmp_path, profile)
     monkeypatch.setattr(kit.shutil, 'which', lambda cmd: f'/fake/{cmd}')
     calls = []
     real_run = subprocess.run
@@ -140,23 +154,24 @@ def test_one_command_one_submit_and_final_report(kit, tmp_path, monkeypatch, fai
         if args[0] == 'sbatch':
             calls.append(args)
             script = (root / 'run' / 'submit.sh').read_text()
-            for directive in ('--nodes=2', '--time=00:20:00', '--cpus-per-task=128', '--gpus-per-node=4',
-                              '--mem=32768M', '--static', '--slurm-step-settings'):
+            for directive in ('--nodes=2', '--time=00:20:00', f'--cpus-per-task={104 if cpu else 128}',
+                              '--mem=32768M', '--static', f'--config {profile}'):
                 assert directive in script
+            assert ('--gpus-per-node=4' in script) == (not cpu)
+            assert '--slurm-step-settings' not in script
             assert '--respawn' not in script
             assert '--exclusive' not in script
             if distributed:
-                assert '--config perlmutter-gpu-srun' in script
                 effective = yaml.safe_load((root / 'config.yaml').read_text())
-                assert 'slurm_steps' not in effective['perlmutter-gpu-srun']
-                assert effective['lammps-kk']['perlmutter-gpu-srun']['environment_setup'] == 'export USER_SITE_TEST=1'
+                assert 'slurm_steps' not in effective[profile]
+                assert effective['lammps-kk'][profile]['environment_setup'] == 'export USER_SITE_TEST=1'
             return subprocess.CompletedProcess(args, 0, 'Submitted batch job 1138\n', '')
         if args[0] == 'squeue':
             return subprocess.CompletedProcess(args, 0, '', '')
         if args[0] != 'sacct':
             return real_run(args, **kwargs)
         plan = make_evidence(kit, root, '1138', collide=failure == 'collide', wrong_lammps_size=failure == 'mpi',
-                             serialize=failure == 'serial')
+                             serialize=failure in ('serial', 'cpu-serial'))
         if distributed:
             make_worker_evidence(kit, root, plan, failure)
         api = kit.pbx(root)
@@ -175,16 +190,29 @@ def test_one_command_one_submit_and_final_report(kit, tmp_path, monkeypatch, fai
         return subprocess.CompletedProcess(args, 0, '1138|COMPLETED|0:0\n', '')
 
     monkeypatch.setattr(subprocess, 'run', fake_scheduler)
-    options = ['--site', 'perlmutter', '--distributed-workers', '--qos', 'holiday_gpu'] if distributed else [
-        '--site', 'kestrel', '--partition', 'gpu-h100s']
+    if cpu:
+        options = ['--site', 'kestrel-cpu', '--partition', 'test-cpu']
+    elif distributed:
+        options = ['--site', 'perlmutter', '--qos', 'holiday_gpu']
+    else:
+        options = ['--site', 'kestrel', '--partition', 'gpu-h100s']
     rc = kit.main(['--root', str(root), '--config', str(cfg), '--account', 'proj', '--confirm', *options])
     assert len(calls) == 1
     report = json.loads((root / 'report.json').read_text())
     assert report['batch_id'] == '1138'
     assert report['scheduler']['state'] == 'COMPLETED'
-    assert report['ok'] == (failure in (None, 'distributed'))
-    assert rc == (failure not in (None, 'distributed'))
-    if distributed:
+    success = failure in (None, 'distributed', 'cpu')
+    assert report['ok'] == success
+    assert rc == (not success)
+    if cpu:
+        assert len(report['jobs']) == 6
+        assert report['same_host_subnode_overlap'] == {
+            'cpu_cpu': failure == 'cpu', 'gpu_gpu': None, 'cpu_gpu': None}
+        assert report['requested']['gpus_per_node'] == 0
+        assert report['requested']['cpus_per_node'] == 104
+        assert all(check['ok'] for hosts in report['distributed_workers']['full_node_checks'].values()
+                   for check in hosts.values())
+    elif distributed:
         assert report['distributed_workers']['full_node_checks']
         if failure == 'distributed':
             assert {m['host'] for m in report['distributed_workers']['managers']} == {'n1', 'n2'}

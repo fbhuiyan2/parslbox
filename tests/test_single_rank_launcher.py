@@ -3,11 +3,10 @@ Tests for build_single_rank_launcher().
 
 Verifies the minimal per-backend command emitter that lands hook subprocesses
 on the FIRST assigned compute node. Asserts:
-  - Per-backend command shape (mpiexec / mpirun / srun flags)
+  - Per-backend command shape (mpiexec / mpirun flags)
   - Only the first hostname is used (multi-node assignments collapse to first)
   - use_short_hostnames strips the domain
   - No rankfile is generated as a side effect (the original collision bug)
-  - srun gets --overlap and --cpu-bind=none for coexistence with the bash_app
   - Unknown backend raises ValueError
 """
 
@@ -52,26 +51,6 @@ class TestPerBackendCommandShape:
 
         assert launcher == "mpirun -np 1 -H host0"
 
-    def test_srun_minimal_command(self):
-        config = MPIConfig(backend=MPIBackend.SRUN)
-        assignment = _make_assignment(["host0"])
-
-        launcher = build_single_rank_launcher(config, assignment)
-
-        assert launcher == "srun --overlap --cpu-bind=none -N 1 -n 1 -w host0"
-
-    def test_srun_includes_overlap_and_cpu_bind_none(self):
-        """--overlap so srun coexists with the bash_app step; --cpu-bind=none
-        so slurm.conf defaults can't grab specific cores."""
-        config = MPIConfig(backend=MPIBackend.SRUN)
-        assignment = _make_assignment(["host0"])
-
-        launcher = build_single_rank_launcher(config, assignment)
-
-        assert "--overlap" in launcher
-        assert "--cpu-bind=none" in launcher
-
-
 # ============================================================================
 # Multi-node collapse: only the FIRST hostname is used
 # ============================================================================
@@ -80,7 +59,6 @@ class TestFirstHostnameOnly:
     @pytest.mark.parametrize("backend,expected_host_part", [
         (MPIBackend.MPICH, "-hosts host0"),
         (MPIBackend.OPENMPI, "-H host0"),
-        (MPIBackend.SRUN, "-w host0"),
     ])
     def test_multi_node_assignment_uses_first_host_only(self, backend, expected_host_part):
         config = MPIConfig(backend=backend)
@@ -102,7 +80,6 @@ class TestShortHostnames:
     @pytest.mark.parametrize("backend,host_flag", [
         (MPIBackend.MPICH, "-hosts"),
         (MPIBackend.OPENMPI, "-H"),
-        (MPIBackend.SRUN, "-w"),
     ])
     def test_short_hostnames_strips_domain(self, backend, host_flag):
         config = MPIConfig(backend=backend, use_short_hostnames=True)
@@ -119,7 +96,6 @@ class TestShortHostnames:
     @pytest.mark.parametrize("backend,host_flag", [
         (MPIBackend.MPICH, "-hosts"),
         (MPIBackend.OPENMPI, "-H"),
-        (MPIBackend.SRUN, "-w"),
     ])
     def test_short_hostnames_off_keeps_full_hostname(self, backend, host_flag):
         config = MPIConfig(backend=backend, use_short_hostnames=False)
@@ -136,7 +112,7 @@ class TestShortHostnames:
 # ============================================================================
 
 class TestNoSideEffectFiles:
-    @pytest.mark.parametrize("backend", [MPIBackend.MPICH, MPIBackend.OPENMPI, MPIBackend.SRUN])
+    @pytest.mark.parametrize("backend", [MPIBackend.MPICH, MPIBackend.OPENMPI])
     def test_no_rankfile_written(self, backend, tmp_path, monkeypatch):
         """Building the launcher must not write rankfile_pbx_*.txt or
         gpu_wrapper_pbx_*.sh — those would collide with the main bash_app's
@@ -151,7 +127,7 @@ class TestNoSideEffectFiles:
         leftovers = list(tmp_path.iterdir())
         assert not leftovers, f"launcher leaked artifacts into tmp_path: {leftovers}"
 
-    @pytest.mark.parametrize("backend", [MPIBackend.MPICH, MPIBackend.OPENMPI, MPIBackend.SRUN])
+    @pytest.mark.parametrize("backend", [MPIBackend.MPICH, MPIBackend.OPENMPI])
     def test_launcher_string_has_no_rankfile_flag(self, backend):
         config = MPIConfig(backend=backend)
         assignment = _make_assignment(["host0", "host1"])
@@ -172,7 +148,6 @@ class TestSubNodeJobAssignments:
     @pytest.mark.parametrize("backend,host_flag", [
         (MPIBackend.MPICH, "-hosts"),
         (MPIBackend.OPENMPI, "-H"),
-        (MPIBackend.SRUN, "-w"),
     ])
     def test_subnode_job_still_minimal(self, backend, host_flag):
         """A sub-node job (e.g. 4 cores on 1 node) still gets the same

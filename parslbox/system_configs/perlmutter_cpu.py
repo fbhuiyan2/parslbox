@@ -3,8 +3,7 @@ from pathlib import Path
 from typing import Optional
 from parsl.config import Config
 from parsl.executors import HighThroughputExecutor
-from parsl.providers import LocalProvider
-from parsl.launchers import SimpleLauncher
+from parslbox.resource_manager.slurm_steps import slurm_worker_provider
 from parslbox.system_configs.base_sysconf import SystemConfig
 
 
@@ -21,6 +20,7 @@ class PerlmutterCpuConfig(SystemConfig):
     """
 
     SYSTEM_NAME = 'perlmutter-cpu'
+    SLURM_DISTRIBUTED_WORKERS = True
     CORES_PER_NODE = 128         # 128 physical cores (SMT disabled for MPI compatibility)
     GPUS_PER_NODE = 0
     SCHEDULER = "SLURM"
@@ -53,25 +53,29 @@ class PerlmutterCpuConfig(SystemConfig):
             run_dir: Path for Parsl's run directory.
             retries: Number of retries for failed Parsl apps.
             max_workers: Optional override for total workers across all nodes.
-                         If None, uses MAX_WORKERS_PER_NODE * nodes.
-                         If provided, will be capped at MAX_WORKERS_PER_NODE * nodes.
+                         Distributed across the allocated nodes for SrunLauncher.
 
         Returns:
             Config: A Parsl configuration object.
         """
         nodes, _ = self.detect_resources()
 
-        if max_workers is not None:
-            max_workers_per_node = min(max_workers, self.MAX_WORKERS_PER_NODE * nodes)
+        if self.SLURM_DISTRIBUTED_WORKERS:
+            worker_cap = self.MAX_WORKERS_PER_NODE
+            if max_workers is not None:
+                worker_cap = min(worker_cap, (max_workers + nodes - 1) // nodes)
         else:
-            max_workers_per_node = self.MAX_WORKERS_PER_NODE * nodes
+            worker_cap = self.MAX_WORKERS_PER_NODE * nodes
+            if max_workers is not None:
+                worker_cap = min(worker_cap, max_workers)
+        max_workers_per_node = max(1, worker_cap)
 
         cores_per_worker = self.CORES_PER_NODE / max_workers_per_node
 
         return Config(
             executors=[
                 HighThroughputExecutor(
-                    label="htex_perlmutter_cpu",
+                    label="htex_" + self.SYSTEM_NAME.replace("-", "_"),
                     heartbeat_period=120,
                     heartbeat_threshold=300,
                     worker_debug=True,
@@ -79,11 +83,7 @@ class PerlmutterCpuConfig(SystemConfig):
                     max_workers_per_node=max_workers_per_node,
                     cores_per_worker=cores_per_worker,
                     prefetch_capacity=0,
-                    provider=LocalProvider(
-                        init_blocks=1,
-                        max_blocks=1,
-                        launcher=SimpleLauncher(),
-                    ),
+                    provider=slurm_worker_provider(self, nodes),
                 )
             ],
             run_dir=str(run_dir),
@@ -100,3 +100,10 @@ class PerlmutterCpuConfig(SystemConfig):
             "cpu_bind_method": "cores",
             "use_hostlist": True
         }
+
+
+class PerlmutterCpuSimpleConfig(PerlmutterCpuConfig):
+    """Keep Parsl workers on the batch node with SimpleLauncher."""
+
+    SYSTEM_NAME = 'perlmutter-cpu-simple'
+    SLURM_DISTRIBUTED_WORKERS = False

@@ -2,6 +2,7 @@ import logging
 from pathlib import Path
 from parslbox.database import database
 from parslbox.apps.appbase import AppBase
+from parslbox.apps.app_helpers import gpus_visible_per_rank
 
 
 class LammpsKokkosApp(AppBase):
@@ -45,39 +46,15 @@ class LammpsKokkosApp(AppBase):
         # surplus idle no matter what N is. Verified against the LAMMPS Kokkos
         # docs and source, Oct 2026.
         #
-        # N must therefore not exceed the smallest number of devices any rank
-        # can see, or a rank indexes past its own mask and lands on a device
-        # that is not there:
-        # - map_gpu: 1 GPU per rank (srun binds each rank to 1 GPU)
-        # - mask_gpu: multi-GPU per rank (e.g., mask_gpu:0x3,0xc → 2 GPUs/rank)
-        # - wrapper script: each rank sees only its own CUDA_VISIBLE_DEVICES
-        # - none/absent: all GPUs visible to each rank
-        from parslbox.system_configs.loader import get_system_config
-        config_name = kwargs['config_name']
+        # N must not exceed the GPUs visible to any rank.
         commands = kwargs.get('mpi_commands', {})
-        gpus_per_node = (commands['PBX_LOCAL_GPU_CAPACITY'] if 'PBX_LOCAL_GPU_CAPACITY' in commands
-                         else get_system_config(config_name).GPUS_PER_NODE)
         if 'PBX_LOCAL_GPU_CAPACITY' in commands:
             lammps_gpu_count = commands.get('PBX_LOCAL_GPUS_PER_RANK', total_gpus)
-        elif 'PBX_SLURM_GPUS_PER_RANK' in commands:
-            lammps_gpu_count = commands['PBX_SLURM_GPUS_PER_RANK']
-        elif total_gpus > 0 and ('map_gpu' in mpi_prefix or ('.sh' in mpi_prefix and 'wrapper' in mpi_prefix)):
-            lammps_gpu_count = 1
-        elif total_gpus > 0 and 'mask_gpu' in mpi_prefix:
-            mpi_commands = kwargs.get('mpi_commands', {})
-            ranks_per_node = mpi_commands.get('PBX_RANKS_PER_NODE')
-            if ranks_per_node:
-                # Defensive: the floor would reach 0 if ranks ever outnumbered
-                # GPUs here. They cannot -- mask_gpu is only emitted when some
-                # rank holds more than one GPU -- but `-k on g 0` makes Kokkos
-                # abort with "compiled with GPU-enabled backend but no GPUs are
-                # requested", so the guard is cheap insurance.
-                lammps_gpu_count = max(1, min(total_gpus, gpus_per_node) // int(ranks_per_node))
-            else:
-                lammps_gpu_count = min(total_gpus, gpus_per_node)
         else:
-            lammps_gpu_count = min(total_gpus, gpus_per_node)
-        
+            from parslbox.system_configs.loader import get_system_config
+            gpus_per_node = get_system_config(kwargs['config_name']).GPUS_PER_NODE
+            lammps_gpu_count = gpus_visible_per_rank(mpi_prefix, total_gpus, gpus_per_node, commands)
+
         # LAMMPS-specific: GPU vs CPU arguments
         if total_gpus > 0:
             # GPU-enabled LAMMPS command with Kokkos

@@ -479,25 +479,15 @@ def submit_job_here(
     pbx_python_env_setup = system_config.get('pbx_python_env_setup', '')
     env_setup_summary = summarize_python_env_setup(pbx_python_env_setup, config_name)
 
-    pinned_slurm = None
-    if scheduler_type == 'slurm':
+    if scheduler_type == 'slurm' and matched_apps:
         from parslbox.resource_manager.mpi_config import load_mpi_config
-        from parslbox.resource_manager.slurm_steps import LEGACY, select_step_settings
+        from parslbox.resource_manager.slurm_steps import uses_slurm_steps
         from parslbox.system_configs.loader import get_system_config
 
         try:
             system = get_system_config(config_name)
-            if system.SCHEDULER != 'SLURM' and 'slurm_steps' in system_config:
-                raise ValueError('Managed Slurm requires a Slurm system profile')
-            default_managed = getattr(system, 'MANAGED_SLURM_DEFAULT', False)
-            managed = None
-            if (default_managed and matched_apps) or 'slurm_steps' in system_config:
-                resolved = {app: load_mpi_config(config_name, app, system, config) for app in matched_apps}
-                managed = select_step_settings(system, config, resolved)
-            if managed:
-                pinned_slurm = managed.serialize()
-            elif default_managed and matched_apps:
-                pinned_slurm = LEGACY
+            resolved = {app: load_mpi_config(config_name, app, system, config) for app in matched_apps}
+            uses_slurm_steps(system, resolved)
         except ValueError as exc:
             raise ValidationError(str(exc)) from exc
 
@@ -536,10 +526,6 @@ def submit_job_here(
     # 30s before the batch job's walltime expires.
     run_options.append(f"--walltime-seconds {int(walltime * 60)}")
 
-    if pinned_slurm is not None:
-        import shlex
-
-        run_options.append("--slurm-step-settings " + shlex.quote(pinned_slurm))
     run_options_str = " ".join(run_options)
 
     # Pin the resolved db/config into the script so `pbx run` inside the

@@ -765,61 +765,6 @@ class TestMPICommandGeneration:
         assert "--depth 8" in mpiexec_cmd
         assert "--cpu-bind depth" in mpiexec_cmd
 
-    def test_srun_minimal_command(self):
-        """Test SRUN command generation with minimal configuration."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 1, 'num_nodes': 1, 'ngpus': 0, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(backend=MPIBackend.SRUN)
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        assert commands["PBX_MPI_PREFIX"] == srun_cmd
-        assert "-n 4" in srun_cmd
-        assert "--ntasks-per-node 4" in srun_cmd
-
-    def test_srun_with_depth_binding(self):
-        """Test SRUN command generation with depth binding."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 1, 'num_nodes': 1, 'ngpus': 0, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            cpu_bind_method="depth",
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--cpus-per-task 8" in srun_cmd
-        assert "--cpu-bind=cores" in srun_cmd
-
-    def test_subnode_gpu_srun_uses_mask_cpu(self):
-        """Test sub-node GPU srun uses mask_cpu for CPU isolation."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 1, 'num_nodes': 1, 'ngpus': 1, 'node_occupancy': 1.0}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            cpu_bind_method="cores",
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--cpu-bind=mask_cpu:" in srun_cmd
-        assert "--overlap" in srun_cmd
-
     def test_subnode_gpu_mpich_depth_binding(self):
         """Test MPICH depth binding for sub-node GPU job uses per-GPU core share.
 
@@ -866,156 +811,6 @@ class TestMPICommandGeneration:
         # 32 cores / 4 GPUs = 8 cores per rank
         assert "--map-by core:PE=8" in mpirun_cmd
         assert "--bind-to core" in mpirun_cmd
-
-    def test_subnode_gpu_depth_binding_with_excluded_cores(self):
-        """Test depth binding for sub-node GPU job accounts for excluded cores.
-
-        On a 32-core/4-GPU node with cores [0,1,30,31] excluded,
-        effective_cores = 28, so cores_per_rank = 28 // 4 = 7.
-        """
-        config = MockSystemConfig(
-            cores_per_node=32, gpus_per_node=4, mpi_cmd="srun",
-            exclude_cores=[0, 1, 30, 31],
-        )
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 1, 'num_nodes': 1, 'ngpus': 1, 'node_occupancy': 1.0}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            cpu_bind_method="depth",
-            use_gpu_wrapper=True,
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        # Sub-node srun uses mask_cpu for CPU isolation
-        assert "--cpu-bind=mask_cpu:" in srun_cmd
-        assert "--overlap" in srun_cmd
-
-    def test_srun_subnode_gpu_native_flags(self):
-        """Test that srun sub-node GPU jobs use map_gpu with pbx IDs and mask_cpu."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 30, 'num_nodes': 1, 'ngpus': 1, 'node_occupancy': 1.0}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            cpu_bind_method="cores",
-            use_hostlist=True,
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--gpu-bind=map_gpu:" in srun_cmd
-        assert "--cpu-bind=mask_cpu:" in srun_cmd
-        assert "--overlap" in srun_cmd
-        assert "--exact" not in srun_cmd
-        assert "--gpus-per-task" not in srun_cmd
-
-    def test_srun_fullnode_gpu_native_flags(self, resource_manager):
-        """Test that full-node srun GPU jobs use --gpus-per-node and --gpu-bind=map_gpu."""
-        job = {'job_id': 31, 'num_nodes': 1, 'ngpus': 4, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = resource_manager.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            cpu_bind_method="cores",
-        )
-        commands = build_mpi_command(mpi_config, resource_manager.system_config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--gpus-per-node=4" in srun_cmd
-        assert "--gpu-bind=map_gpu:0,1,2,3" in srun_cmd
-        assert "--gres" not in srun_cmd
-        assert "--exact" not in srun_cmd
-
-    def test_srun_cpu_job_no_gpu_flags(self):
-        """Test that CPU-only srun jobs do NOT include GPU-related flags."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 32, 'num_nodes': 1, 'ngpus': 0, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(backend=MPIBackend.SRUN)
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--gres" not in srun_cmd
-        assert "--gpu-bind" not in srun_cmd
-        assert "--gpus-per-node" not in srun_cmd
-        assert "--gpus-per-task" not in srun_cmd
-
-    def test_srun_gpu_disable_override(self):
-        """Test that native GPU flags can be disabled via MPI config."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 33, 'num_nodes': 1, 'ngpus': 1, 'node_occupancy': 1.0}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            disable=["gpu-bind"],
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        srun_cmd = commands["PBX_SRUN_PREFIX"]
-        assert "gpu-bind" not in srun_cmd
-
-    def test_srun_subnode_gpu_has_overlap(self):
-        """Test that srun sub-node GPU jobs include --overlap."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 40, 'num_nodes': 1, 'ngpus': 1, 'node_occupancy': 1.0}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(backend=MPIBackend.SRUN)
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        assert "--overlap" in commands["PBX_SRUN_PREFIX"]
-        assert "--exact" not in commands["PBX_SRUN_PREFIX"]
-
-    def test_srun_subnode_cpu_has_overlap(self):
-        """Test that srun sub-node CPU jobs include --overlap."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 41, 'num_nodes': 1, 'ngpus': 0, 'node_occupancy': 0.5, 'ranks_per_node': 2}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(backend=MPIBackend.SRUN)
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        assert "--overlap" in commands["PBX_SRUN_PREFIX"]
-        assert "--exact" not in commands["PBX_SRUN_PREFIX"]
-
-    def test_srun_fullnode_has_overlap(self):
-        """Test that srun full-node jobs include --overlap (required when running
-        inside an outer SrunLauncher step; harmless otherwise)."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 42, 'num_nodes': 1, 'ngpus': 4, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(backend=MPIBackend.SRUN)
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        assert "--overlap" in commands["PBX_SRUN_PREFIX"]
 
     def test_gpu_wrapper_disabled_via_config(self, resource_manager):
         """Test that gpu-wrapper can be disabled via MPIConfig.disable."""
@@ -1114,25 +909,6 @@ class TestMPICommandGeneration:
         assert "--rankfile /tmp/my_rankfile" in cmd
         assert "-np 4" in cmd  # core arg that should remain
 
-    def test_disable_core_arg_srun_ntasks_per_node(self):
-        """Test that disable can remove --ntasks-per-node from core mpi_args (srun)."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 21, 'num_nodes': 1, 'ngpus': 0, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            disable=["--ntasks-per-node"],
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--ntasks-per-node" not in cmd
-        assert "-n 4" in cmd  # core arg that should remain
-
     def test_disable_core_arg_mpich_ppn(self):
         """Test that disable can remove --ppn from core mpi_args (MPICH)."""
         config = MockSystemConfig(mpi_cmd="mpiexec")
@@ -1151,47 +927,6 @@ class TestMPICommandGeneration:
         cmd = commands["PBX_MPIEXEC_PREFIX"]
         assert "--ppn" not in cmd
         assert "-n 4" in cmd  # core arg that should remain
-
-    def test_add_flags_srun(self):
-        """Test adding custom flags via add for srun backend."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 23, 'num_nodes': 1, 'ngpus': 0, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            add=["--exclusive", "--mem=64G"],
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--exclusive" in cmd
-        assert "--mem=64G" in cmd
-
-    def test_disable_and_add_combined_srun(self):
-        """Test disable + add working together for srun backend."""
-        config = MockSystemConfig(mpi_cmd="srun")
-        rm = ResourceManager(config, job_tracker=None)
-
-        job = {'job_id': 24, 'num_nodes': 1, 'ngpus': 0, 'node_occupancy': 1.0, 'ranks_per_node': 4}
-        assignment = rm.assign_resources(job)
-        spec = create_job_resource_spec(job)
-
-        mpi_config = MPIConfig(
-            backend=MPIBackend.SRUN,
-            disable=["--ntasks-per-node"],
-            add=["--exclusive"],
-        )
-        commands = build_mpi_command(mpi_config, config, assignment, spec)
-
-        cmd = commands["PBX_SRUN_PREFIX"]
-        assert "--ntasks-per-node" not in cmd
-        assert "--exclusive" in cmd
-        assert "-n 4" in cmd
-
 
 class TestRankfileGeneration:
     """Test rankfile generation for OpenMPI and MPICH."""
@@ -1560,18 +1295,17 @@ def test_mpi_command_generation_workflow():
     assignment = rm.assign_resources(job)
     spec = create_job_resource_spec(job)
 
-    # Test across all three backends
+    # Test the MPI command builder backends
     backends = [
         (MPIBackend.OPENMPI, "PBX_MPIRUN_PREFIX"),
         (MPIBackend.MPICH, "PBX_MPIEXEC_PREFIX"),
-        (MPIBackend.SRUN, "PBX_SRUN_PREFIX"),
     ]
 
     for backend, expected_key in backends:
         mpi_config = MPIConfig(
             backend=backend,
             use_gpu_wrapper=True,
-            cpu_bind_method="rankfile" if backend != MPIBackend.SRUN else "list",
+            cpu_bind_method="rankfile",
         )
         commands = build_mpi_command(mpi_config, config, assignment, spec)
 
@@ -1584,11 +1318,7 @@ def test_mpi_command_generation_workflow():
         cmd = commands["PBX_MPI_PREFIX"]
         assert "2" in cmd  # total ranks
 
-        # Verify GPU wrapper: present for openmpi/mpich, skipped for srun
-        if backend == MPIBackend.SRUN:
-            assert "gpu_wrapper" not in cmd
-        else:
-            assert "gpu_wrapper" in cmd
+        assert "gpu_wrapper" in cmd
 
 
 if __name__ == "__main__":

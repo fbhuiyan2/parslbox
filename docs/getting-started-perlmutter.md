@@ -1,57 +1,49 @@
 # Getting Started with ParslBox on Perlmutter
 
-ParslBox manages application jobs in a database and runs them within scheduler allocations. The tutorial installs `pbx`, configures Perlmutter, and submits one Python test job to Slurm. Unlike the ALCF systems in the other guides, Perlmutter uses Slurm, so this page uses `pbx sbatch` (or `pbx scancel`) instead of `pbx qsub` (or `qsub`/`qdel`).
+ParslBox manages application jobs in a database and runs them within scheduler allocations. The tutorial installs `pbx`, creates an isolated configuration, and submits one Python affinity test to Slurm with `pbx sbatch`.
 
-You need a NERSC account, a project allocation, and a writable project directory accessible from compute nodes. Run the commands in a Bash shell on a Perlmutter login node. Installation requires internet access and a Python package index. Replace the project and account placeholders before submitting.
+You need a NERSC account, a project allocation, and a writable project directory accessible from compute nodes. Run the commands in Bash on a Perlmutter login node. Installation requires internet access and a Python package index. Replace every placeholder before submitting.
 
 ## 1. Prepare the workspace and install ParslBox
 
-Set your project directory and NERSC account, then create a fresh workspace on scratch (or another project directory that is visible from compute nodes). The random suffix avoids replacing an existing workspace. Record the printed workspace path.
+Set your compute-visible project directory, account, partition, and Quality of Service (QoS). Use only a GPU partition and QoS confirmed for your project. Then create a fresh workspace and record the printed path.
 
 ```bash
-export PROJECT_DIR="$SCRATCH"  # e.g. /pscratch/sd/<user>; a CFS project path works too
+export PROJECT_DIR="/absolute/path/to/your/compute-visible/project"
 export NERSC_ACCOUNT="YOUR_NERSC_PROJECT"
+export NERSC_PARTITION="YOUR_PROJECT_ELIGIBLE_GPU_PARTITION"
+export NERSC_QOS="YOUR_ACCOUNT_ELIGIBLE_QOS"
 cd "$PROJECT_DIR"
 export WORK=$(mktemp -d "$PROJECT_DIR/parslbox-tutorial.XXXXXX")
 echo "$WORK"
 cd "$WORK"
-```
-
-Load the NERSC-provided `python` module and check the Python version. ParslBox requires Python 3.11, 3.12, or 3.13.
-
-```bash
 module load python
 python3 --version
-```
-
-Create a virtual environment, install from the public repository, and verify the installation from outside the source clone.
-
-```bash
 python3 -m venv "$WORK/.venv"
 source "$WORK/.venv/bin/activate"
 git clone https://github.com/fbhuiyan2/parslbox.git "$WORK/parslbox"
 python -m pip install "$WORK/parslbox"
 cd "$WORK"
-command -v python
-command -v pbx
+command -v python pbx
 python -c 'import parslbox; print(parslbox.__file__)'
-pbx --help
 ```
 
-The Python and `pbx` paths should be under `$WORK/.venv`. Resolve any installation or import error before continuing.
+ParslBox requires Python 3.11, 3.12, or 3.13. The Python and `pbx` paths should be under `$WORK/.venv`. Resolve any installation or import error before continuing.
 
 ## 2. Configure ParslBox
 
+The two environment variables keep the tutorial config and database inside `$WORK`, separate from any shared home configuration.
+
 ```bash
-export PBX_DB_PATH="$WORK"  # Keep this tutorial's job database in the workspace.
+export PBX_CONFIG_PATH="$WORK"
+export PBX_DB_PATH="$WORK"
+pbx config "$WORK"
 echo "$WORK/.venv/bin/activate"
 ```
 
-For a first-time setup, run `pbx config`. Accept the default home location and select the `perlmutter-gpu` and `python` menu entries. (Select `perlmutter-cpu` instead if you only need CPU nodes.)
+Select the `perlmutter-gpu` and `python` menu entries. The wizard creates `$WORK/config.yaml` and `$WORK/job_database_pbx.db`. If you reuse an existing config instead, work on a copy and merge blocks without duplicating top-level keys.
 
-If `~/.parslbox/config.yaml` already exists, skip the wizard and reuse the file. Use the [configuration reference](https://github.com/fbhuiyan2/parslbox/blob/main/docs/config-file.md) to add any missing Perlmutter or Python settings.
-
-Open `~/.parslbox/config.yaml` in a text editor. Keep the generated scheduler template, `perlmutter-gpu.sched_opts`, and `perlmutter-gpu.mpi` settings. Edit or add the two setup blocks below without duplicating top-level keys. Replace each `source` placeholder with the absolute activation path printed above, not `$WORK`.
+Edit `$WORK/config.yaml`. Keep the generated Slurm template, `perlmutter-gpu.sched_opts`, and `perlmutter-gpu.mpi` settings. Replace both `source` placeholders with the absolute activation path printed above.
 
 ```yaml
 perlmutter-gpu:
@@ -60,10 +52,6 @@ perlmutter-gpu:
     module reset
     module load python
     source /absolute/path/to/your/tutorial-workspace/.venv/bin/activate
-  # Keep the generated sched_opts and mpi entries here.
-```
-
-```yaml
 python:
   perlmutter-gpu:
     environment_setup: |
@@ -73,34 +61,19 @@ python:
       source /absolute/path/to/your/tutorial-workspace/.venv/bin/activate
 ```
 
-The Slurm batch script runs `perlmutter-gpu.pbx_python_env_setup` to reset the module environment, load `python`, and activate the virtual environment before calling `pbx run`. ParslBox then runs `python.perlmutter-gpu.environment_setup` before launching the test script, so the test uses the Python interpreter from that same virtual environment.
+The batch script runs `pbx_python_env_setup` before `pbx run`. ParslBox then runs the Python app's `environment_setup` before the test script. The resolved `mpi.backend: srun` always selects the same native exact application engine, with no YAML selector or mode stanza. Supported native application options keep their existing meaning.
 
-Keep `module purge` at the top of each app's `environment_setup` to clear inherited modules and avoid conflicts when the app loads the modules it needs.
+`perlmutter-gpu` now uses distributed `SrunLauncher` workers, with one manager per allocated node. To use batch-local `SimpleLauncher` workers instead, select `perlmutter-gpu-simple` consistently in the wizard, YAML, and commands. The outer distributed worker step is GPU-free and uses `--overlap`. Application and hook steps use `--exact` without `--overlap`.
 
-The generated `perlmutter-gpu` entry already requests GPU nodes (`#SBATCH --constraint=gpu` and `#SBATCH --gpus-per-node=4`). For 80 GB HBM nodes, override `sched_opts` with `#SBATCH --constraint=gpu&hbm80g`. Add `#SBATCH --qos=regular` (or another QoS) through `sched_opts` or with `--sched-opts` at submission time; NERSC jobs without an explicit QoS default to `debug` (30-minute limit). Perlmutter jobs are selected primarily by `--constraint` and QoS; some Slurm partitions still exist (for example `gpu_ss11` for GPU nodes and `regular_milan_ss11` for CPU nodes), so check `sinfo` if in doubt. GPU jobs are charged to the GPU allocation of your project.
-
-### Pointing an app at a Shifter image (LAMMPS example)
-
-NERSC distributes ready-made software stacks as [Shifter](https://docs.nersc.gov/development/containers/shifter/how-to-use/) images. To run LAMMPS from the `nersc/lammps_all` image, point `executable_path` at `shifter` with the image and the in-image command, exactly as in this working configuration:
-
-```yaml
-lammps-kk:
-  perlmutter-gpu:
-    executable_path: "shifter --image=docker:nersc/lammps_all:25.04 --module=mpich,gpu lmp"
-```
-
-ParslBox writes the `executable_path` string into the generated job script, which the shell then parses, so spaces in the value are fine; `--module=mpich,gpu` gives the container access to Cray MPICH and the NVIDIA driver. The image is pulled automatically on first use (`shifterimg pull docker:nersc/lammps_all:25.04` pre-stages it). If a validator or test harness requires the executable to be a single path token, wrap the command in a small shell script and point `executable_path` at the wrapper instead.
-
-Check the activation file and run `pbx ls`. Confirm that both edited blocks contain the absolute path printed above. Login-node checks do not validate the compute-node environment.
+`perlmutter-gpu-srun` is retired. Migrate its system and app YAML keys to `perlmutter-gpu` without overwriting existing entries. Move former batch-local `perlmutter-gpu` keys to `perlmutter-gpu-simple` to retain that layout. Keep ORCA and other launcher types separate from native `srun` apps. OpenMPI, MPICH, PBS, and workstation behavior is unchanged.
 
 ```bash
 test -f "$WORK/.venv/bin/activate" && echo "Activation file exists"
-pbx ls
 ```
 
-## 3. Register and submit the test job
+## 3. Register and submit the affinity test
 
-Create a job directory and copy the affinity-reporting script from the clone.
+Create a job directory and copy the test from the clone.
 
 ```bash
 mkdir "$WORK/first-job"
@@ -111,52 +84,77 @@ pbx add "$WORK/first-job" --app python --config perlmutter-gpu \
 pbx ls --tag first-test
 ```
 
-Record the ParslBox job ID printed by `pbx add` or shown by `pbx ls`. The job should be `Ready`. The request uses one node and one GPU, and Python defaults to one MPI rank per node. `--envfile pass` skips the per-job environment file but still runs the app setup in `config.yaml`. Use `--envfile` with a file path if a Python job needs a different environment.
+Record the ParslBox job ID. The app request is one node, one GPU, and one rank, while the Slurm grant below separately requests 128 CPUs, 4 GPUs, and 32G RAM. The app step requests one GPU from that grant. `--envfile pass` skips a per-job environment file but keeps the configured app setup.
 
-The script prints its host, GPU affinity mask, and CPU affinity before calling `report_status("done")`. It does not perform a GPU calculation. Python jobs must report `done` or `failed`. A missing report or an execution error results in `Failed`.
+The `srun` path reads actual per-host CPU, GPU, and RAM grants. Application and hook steps use `--exact` without `--overlap`. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
 
-Create a fresh run directory inside the workspace. `pbx sbatch` invokes Slurm from this run directory, so the submission happens there.
+`pbx sbatch` requires `--queue` and writes its value verbatim as `#SBATCH --partition`. Do not omit it or leave it empty with the stock template. Create a fresh run directory and submit with your confirmed placeholders replaced.
 
 ```bash
 cd "$WORK"
 export RUN_DIR=$(mktemp -d "$WORK/pbxrun.XXXXXX")
 echo "Slurm run directory: $RUN_DIR"
-pbx sbatch --config perlmutter-gpu --job-name pbx-first --queue gpu_ss11 \
+pbx sbatch --config perlmutter-gpu --job-name pbx-first --queue "$NERSC_PARTITION" \
   --select 1 --walltime 15 --project "$NERSC_ACCOUNT" \
-  --sched-opts '#SBATCH --qos=debug' \
-  --apps python --tags first-test --rundir "$RUN_DIR"
+  --apps python --tags first-test --rundir "$RUN_DIR" \
+  --sched-opts "#SBATCH --qos=$NERSC_QOS" \
+  --sched-opts '#SBATCH --constraint=gpu' \
+  --sched-opts '#SBATCH --gpus-per-node=4' \
+  --sched-opts '#SBATCH --ntasks-per-node=1' \
+  --sched-opts '#SBATCH --cpus-per-task=128' \
+  --sched-opts '#SBATCH --mem=32G'
 ```
 
-`--queue` is the Slurm partition (`gpu_ss11` for GPU nodes, `regular_milan_ss11` for CPU nodes; partition names change, so check `sinfo`). `--select 1` requests one node and `--walltime 15` requests 15 minutes; the `debug` QoS allows up to 8 nodes for 30 minutes, which covers this test. QoS can also be set in `perlmutter-gpu.sched_opts` in `config.yaml`. The generated `--constraint=gpu` and `--gpus-per-node=4` directives come from the built-in defaults (or your `sched_opts`); override them with additional `--sched-opts` flags if needed. Record the printed Slurm job ID. It identifies the batch allocation, not the ParslBox job.
+The generated profile also supplies `constraint=gpu` and `gpus-per-node=4`. Matching CLI directives override those keys rather than adding duplicates. The CPU, GPU, memory, and walltime values are example requests, not universal policy limits. Record the printed Slurm batch ID separately from the ParslBox job ID.
 
-## 4. Monitor and verify the test
+## 4. Monitor and verify
 
 Replace the placeholders with the recorded IDs.
 
 ```bash
-export PBX_JOB_ID="YOUR_PARSLBOX_JOB_ID"
-export SLURM_JOB_ID="YOUR_SLURM_JOB_ID"
-squeue -j "$SLURM_JOB_ID"
+PBX_JOB_ID="YOUR_PARSLBOX_JOB_ID"
+BATCH_ID="YOUR_SLURM_BATCH_ID"
+squeue -j "$BATCH_ID"
 pbx ls --tag first-test
 pbx info "$PBX_JOB_ID" --status --sched-job-id
-```
-
-`squeue` shows the Slurm allocation, while `pbx ls` and `pbx info` show the application job in the ParslBox database. Once the test finishes, inspect its output and error files.
-
-```bash
 cat "$WORK/first-job/pbx_job_${PBX_JOB_ID}.out"
 cat "$WORK/first-job/pbx_job_${PBX_JOB_ID}.err"
 ```
 
-A successful test has ParslBox status `Done` and output containing host and GPU affinity information. The test covers host and affinity reporting, not GPU computation.
+`squeue` reads the Slurm allocation identified by `BATCH_ID`. `pbx info` reads the ParslBox job identified by `PBX_JOB_ID` and can display its scheduler ID. A successful test has ParslBox status `Done`.
 
-If the test does not finish, read `$RUN_DIR/pbx_scheduler.out` for Slurm startup problems and the app `.out` and `.err` files above. Cancel an active allocation with `pbx scancel "$SLURM_JOB_ID"` if needed.
+The script prints its host, `CUDA_VISIBLE_DEVICES`, and CPU affinity before calling `report_status("done")`. It reports device visibility rather than universally unique identifiers (UUIDs) for the GPUs and runs no GPU kernel or numerical check. A missing report marks the Python job `Failed`.
 
-## Next steps and references
+Two earlier two-node mixed smoke tests passed on Perlmutter GPU with distributed workers (formerly `perlmutter-gpu-srun`) and batch-local workers (formerly `perlmutter-gpu`). The passes correspond to the layouts now selected by `perlmutter-gpu` and `perlmutter-gpu-simple`, respectively. The Perlmutter passes do not live-validate the new CPU profiles or establish universal resource enforcement and scaling behavior.
 
-For other applications, follow the references below and use a fresh project-local run directory for each submission. In later shells, set `WORK` to the recorded workspace, then run `module load python`, `source "$WORK/.venv/bin/activate"`, and `export PBX_DB_PATH="$WORK"` before using `pbx`.
+If the test stalls, read `$RUN_DIR/pbx_scheduler.out` and the app output files. Cancel an active allocation with `pbx scancel "$BATCH_ID"`. In later shells, restore `WORK`, reload Python, activate `.venv`, and re-export both `PBX_*` paths.
 
-- [Running jobs on Perlmutter](https://docs.nersc.gov/systems/perlmutter/running-jobs/)
-- [NERSC queues and QoS policy](https://docs.nersc.gov/jobs/policy/)
-- [Using Shifter at NERSC](https://docs.nersc.gov/development/containers/shifter/how-to-use/)
-- ParslBox references include [configuration](https://github.com/fbhuiyan2/parslbox/blob/main/docs/config-file.md), [commands](https://github.com/fbhuiyan2/parslbox/blob/main/docs/commands.md), [applications and status reporting](https://github.com/fbhuiyan2/parslbox/blob/main/docs/apps.md), and [custom applications](https://github.com/fbhuiyan2/parslbox/blob/main/docs/apps.md#custom-apps).
+## 5. Optional LAMMPS with Shifter
+
+NERSC distributes software through [Shifter](https://docs.nersc.gov/development/containers/shifter/how-to-use/). Pre-pull the image before submission and verify access for your project.
+
+```bash
+shifterimg pull docker:nersc/lammps_all:25.04
+```
+
+The image with `--module=mpich,gpu` worked in a live Perlmutter campaign, but first use is not guaranteed to pull it. For a multiword Shifter command, create `$WORK/lammps-shifter` with the following content, then run `chmod +x "$WORK/lammps-shifter"`.
+
+```bash
+#!/bin/bash
+exec shifter --image=docker:nersc/lammps_all:25.04 --module=mpich,gpu lmp "$@"
+```
+
+Add the following block to `$WORK/config.yaml`.
+
+```yaml
+lammps-kk:
+  perlmutter-gpu:
+    executable_path: "/absolute/path/to/your/tutorial-workspace/lammps-shifter"
+```
+
+Register with `--app lammps-kk` and supply an input file. The single-token executable path points to the wrapper, which supplies the multiword Shifter command. Use a GPU-capable LAMMPS build and reuse only partition, QoS, and resource values confirmed for that job.
+
+## References
+
+- [Running jobs on Perlmutter](https://docs.nersc.gov/systems/perlmutter/running-jobs/) and [NERSC queues and QoS policy](https://docs.nersc.gov/jobs/policy/)
+- ParslBox [configuration](config-file.md), [commands](commands.md), [applications](apps.md), and [custom apps](apps.md#custom-apps).

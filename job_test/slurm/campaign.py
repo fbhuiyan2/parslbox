@@ -85,10 +85,7 @@ def make_plan(args):
         options.append(f'#SBATCH --qos={args.qos}')
     if args.exclusive:
         options.append('#SBATCH --exclusive')
-    settings = {'mode': 'legacy'} if args.legacy else {'mode': 'managed-v1', 'cpu_bind': 'threads'}
-    if args.case == 'memory' and not args.legacy:
-        settings['step_memory_mib'] = 9 * 1024
-    return dict(site=args.site, system=system, case=args.case, mode=settings['mode'], steps=settings,
+    return dict(site=args.site, system=system, case=args.case,
                 config=str(args.config), account=args.account, partition=args.partition, qos=args.qos,
                 nodes=nodes, cpus=cpus, gpus=gpus, memory_mib=1024 * mem, exclusive=args.exclusive,
                 sched_opts=options, jobs=jobs, concurrent=pairs, serial=serial,
@@ -104,14 +101,15 @@ def pbx(root):
 def register(root, plan):
     config = yaml.safe_load(Path(plan['config']).read_text())
     system = config[plan['system']]
-    system['slurm_steps'] = plan['steps']
     # Use the deliberately explicit allocation, not stale flags from a home setup.
     system['sched_opts'] = '\n'.join(plan['sched_opts'])
-    config['python'][plan['system']].pop('slurm_step_memory_mib', None)
-    probe_app = 'python' if plan['mode'] == 'legacy' else 'slurm-probe'
-    if probe_app != 'python':
-        config['custom_apps'] = {probe_app: {'module': str(HERE / 'hook_app.py'), 'class': 'SlurmProbe'}}
-        config[probe_app] = {plan['system']: config['python'][plan['system']].copy()}
+    probe_app = 'slurm-probe'
+    config['custom_apps'] = {probe_app: {'module': str(HERE / 'hook_app.py'), 'class': 'SlurmProbe'}}
+    probe_config = config['python'][plan['system']].copy()
+    probe_config.pop('slurm_step_memory_mib', None)
+    if plan['case'] == 'memory':
+        probe_config['slurm_step_memory_mib'] = 9 * 1024
+    config[probe_app] = {plan['system']: probe_config}
     plan['app'] = probe_app
     root.mkdir(parents=False, exist_ok=False)
     with (root / 'config.yaml').open('x') as stream:
@@ -182,17 +180,16 @@ def verify(root, plan):
         raise ValueError('Refusing to initialize missing campaign DB or config')
     rows = {row['job_id']: row for row in pbx(root).list_jobs()}
     probes, errors, notes = {}, [], []
-    if plan['mode'] == 'managed-v1':
-        grant = load_campaign(root / 'run', 'slurm_grant.json')
-        if str(grant['job_id']) != str(submit_record['job_id']):
-            errors.append('Managed grant came from an unexpected batch')
-        if plan['case'] == 'pack' and not plan['exclusive'] and any(
-                h['cpus'] >= 128 or h['gpus'] >= 4 for h in grant['hosts']):
-            errors.append('The shared packing case did not receive a partial CPU and GPU grant')
-        if len(grant['hosts']) != plan['nodes'] or any(
-                h['cpus'] < plan['cpus'] or h['gpus'] < plan['gpus'] or h['memory_mib'] < plan['memory_mib']
-                for h in grant['hosts']):
-            errors.append('Allocation grant was smaller than the campaign request')
+    grant = load_campaign(root / 'run', 'slurm_grant.json')
+    if str(grant['job_id']) != str(submit_record['job_id']):
+        errors.append('Managed grant came from an unexpected batch')
+    if plan['case'] == 'pack' and not plan['exclusive'] and any(
+            h['cpus'] >= 128 or h['gpus'] >= 4 for h in grant['hosts']):
+        errors.append('The shared packing case did not receive a partial CPU and GPU grant')
+    if len(grant['hosts']) != plan['nodes'] or any(
+            h['cpus'] < plan['cpus'] or h['gpus'] < plan['gpus'] or h['memory_mib'] < plan['memory_mib']
+            for h in grant['hosts']):
+        errors.append('Allocation grant was smaller than the campaign request')
     for job in plan['jobs']:
         name = job['name']
         status = rows.get(job['id'], {}).get('status')
@@ -220,16 +217,15 @@ def verify(root, plan):
         if plan.get('mpi_check', False) and job['nodes'] > 1 and any(
                 r.get('mpi_size') != job['nodes'] * job['ranks'] for r in found):
             errors.append(f'{name}: MPI collective evidence missing or incorrect')
-        if plan['mode'] == 'managed-v1':
-            for hook in ('pre', 'post'):
-                marker = root / name / f'hook-{hook}.json'
-                if not marker.is_file():
-                    errors.append(f'{name}: missing {hook}-processing step')
-                else:
-                    data = json.loads(marker.read_text())
-                    if (data['host'] not in {r['host'] for r in found} or len(data['cpus']) != 1
-                            or data['cuda_devices'] or data['step'] in {r['step'] for r in found}):
-                        errors.append(f'{name}: incorrect {hook}-processing step resources')
+        for hook in ('pre', 'post'):
+            marker = root / name / f'hook-{hook}.json'
+            if not marker.is_file():
+                errors.append(f'{name}: missing {hook}-processing step')
+            else:
+                data = json.loads(marker.read_text())
+                if (data['host'] not in {r['host'] for r in found} or len(data['cpus']) != 1
+                        or data['cuda_devices'] or data['step'] in {r['step'] for r in found}):
+                    errors.append(f'{name}: incorrect {hook}-processing step resources')
         if found and not any(r.get('memory') for r in found):
             notes.append(f'{name}: no readable cgroup-v2 memory evidence')
     for a, b in plan['concurrent']:
@@ -264,7 +260,6 @@ def main():
             command.add_argument('--account', type=safe_name, required=True)
             command.add_argument('--qos', type=safe_name)
             command.add_argument('--exclusive', action='store_true')
-            command.add_argument('--legacy', action='store_true')
             command.add_argument('--mpi-check', action='store_true',
                                  help='Multi case only: run collectives using the configured mpi4py')
         if action == 'submit':

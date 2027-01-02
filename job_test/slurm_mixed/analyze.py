@@ -111,9 +111,10 @@ def job_report(root, case, batch, state, grant_hosts):
             'observed': hosts, 'ranks': good, 'lammps_run': lammps, 'workload_interval': window, 'errors': errors}
 
 
-def pair_reports(jobs):
+def pair_reports(jobs, *, cpu_only=False):
     results, errors = [], []
-    coverage = {'cpu_cpu': False, 'gpu_gpu': False, 'cpu_gpu': False}
+    coverage = {'cpu_cpu': False, 'gpu_gpu': None if cpu_only else False,
+                'cpu_gpu': None if cpu_only else False}
     for (a, one), (b, two) in itertools.combinations(jobs.items(), 2):
         win_a, win_b = one['workload_interval'], two['workload_interval']
         seconds = shared_seconds(win_a, win_b) if win_a and win_b else None
@@ -136,7 +137,7 @@ def pair_reports(jobs):
             count = bool(one['expected']['gpus_per_node']) + bool(two['expected']['gpus_per_node'])
             coverage[('cpu_cpu', 'cpu_gpu', 'gpu_gpu')[count]] = True
     for category, observed in coverage.items():
-        if not observed:
+        if observed is False:
             errors.append(f'{category}: no verified same-node overlap between sub-node Python and LAMMPS jobs')
     return results, coverage, errors
 
@@ -255,7 +256,7 @@ def analyze(root, batch, scheduler=None):
             for case in plan.get('jobs', [])}
     for name, job in jobs.items():
         errors.extend(f'{name}: {error}' for error in job['errors'])
-    pairs, coverage, pair_errors = pair_reports(jobs)
+    pairs, coverage, pair_errors = pair_reports(jobs, cpu_only=plan.get('gpus_per_node') == 0)
     errors.extend(pair_errors)
     workers = None
     if plan.get('distributed_workers'):

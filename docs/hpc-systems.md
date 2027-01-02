@@ -1,6 +1,6 @@
 # Supported systems
 
-ParslBox ships 26 HPC system configs plus the `local` profile. HPC names work with `pbx add`, `pbx qsub`, `pbx sbatch`, and `pbx run`. The `local` profile works with config generation, registration, `pbx info`, and direct `pbx run --config local` execution on the current Linux, WSL, or macOS host. `ParslBox.available_systems()` and the MCP discovery tool return registry attributes without runtime resource detection.
+ParslBox ships 28 HPC system configs plus the `local` profile. HPC names work with `pbx add`, `pbx qsub`, `pbx sbatch`, and `pbx run`. The `local` profile works with config generation, registration, `pbx info`, and direct `pbx run --config local` execution on the current Linux, WSL, or macOS host. `ParslBox.available_systems()` and the MCP discovery tool return registry attributes without runtime resource detection.
 
 | System | Scheduler | GPUs/Node | GPU Type | Cores/Node | MPI Backend |
 |---|---|---:|---|---:|---|
@@ -13,9 +13,11 @@ ParslBox ships 26 HPC system configs plus the `local` profile. HPC names work wi
 | **lcrc-improv** | PBS | 0 | CPU-only | 128 | OpenMPI |
 | **pinnacles-cenvalarc** | SLURM | 2 (registry) | NVIDIA L40S / H200 NVL | 64 | srun |
 | **perlmutter-gpu** | SLURM | 4 | NVIDIA A100 | 128 | srun |
+| **perlmutter-gpu-simple** | SLURM | 4 | NVIDIA A100 | 128 | srun |
 | **perlmutter-cpu** | SLURM | 0 | CPU-only | 128 | srun |
-| **perlmutter-gpu-srun** | SLURM | 4 | NVIDIA A100 | 128 | srun |
+| **perlmutter-cpu-simple** | SLURM | 0 | CPU-only | 128 | srun |
 | **kestrel-cpu** | SLURM | 0 | CPU-only | 104 | srun |
+| **kestrel-cpu-simple** | SLURM | 0 | CPU-only | 104 | srun |
 | **kestrel-gpu** | SLURM | 4 | NVIDIA H100 | 128 | srun |
 | **delta-cpu** | SLURM | 0 | CPU-only | 128 | srun |
 | **delta-gpu** | SLURM | 4 | NVIDIA A100 / A40 | 64 | srun |
@@ -30,6 +32,10 @@ ParslBox ships 26 HPC system configs plus the `local` profile. HPC names work wi
 | **bridges2-cpu** | SLURM | 0 | CPU-only | 128 | srun |
 | **bridges2-v100** | SLURM | 8 | NVIDIA V100 | 40 | srun |
 | **bridges2-h100** | SLURM | 8 | NVIDIA H100 | 104 | srun |
+
+`kestrel-cpu`, `perlmutter-cpu`, and `perlmutter-gpu` use distributed `SrunLauncher` workers, with one manager per allocated node. `kestrel-cpu-simple`, `perlmutter-cpu-simple`, and `perlmutter-gpu-simple` select batch-local `SimpleLauncher` placement. Other profiles, including `kestrel-gpu`, are unchanged. For distributed workers, the outer worker step is GPU-free and uses `--overlap`, while application and hook steps use `--exact` without `--overlap`. The resolved `mpi.backend: srun` always selects the same native exact application engine, with no YAML selector or mode stanza.
+
+`perlmutter-gpu-srun` is retired. Migrate its system and app YAML keys to `perlmutter-gpu` without overwriting existing entries. To retain the former batch-local `perlmutter-gpu` configuration, move its system and app keys to `perlmutter-gpu-simple` instead.
 
 HPC registry values are static class attributes. For Pinnacles, the registry reports 2 GPUs/node, while runtime `detect_resources()` counts `nvidia-smi -L` entries and can return 0 on CPU partitions or when detection fails. API and MCP discovery expose the HPC registry value and do not run this autodetection.
 
@@ -51,9 +57,9 @@ Real Parsl static and dynamic CPU dependency runs completed. WSL2 direct CPU and
 
 ## Validation status
 
-The Kestrel, Delta, Anvil, Expanse, Midway3, and Bridges-2 configs were written from site documentation and have not been run on those systems. Treat their defaults as starting points and adjust them through `config.yaml` and `--sched-opts`. Several sites share nodes, so GPU counts and types are requested in scheduler options rather than fixed for every job.
+Delta, Anvil, Expanse, Midway3, and Bridges-2 still need live validation. On Kestrel, two concurrent Python GPU steps passed inside a full CPU/GPU grant, but the mixed Python/LAMMPS GPU launch issue remains open. The new CPU profiles have not been live-tested. Treat the defaults for these profiles as starting points and adjust them through `config.yaml` and `--sched-opts`. Several sites share nodes, so GPU counts and types are requested in scheduler options rather than fixed for every job.
 
-SLURM sub-node allocations are untested. Use whole-node allocations until the target system has been checked. The assumptions are listed in [the resource-manager reference](../parslbox/resource_manager/README.md#slurm-sub-node-allocations-untested).
+Two earlier two-node Perlmutter GPU smoke tests passed with distributed workers (formerly `perlmutter-gpu-srun`) and batch-local workers (formerly `perlmutter-gpu`). The passes correspond to the layouts now selected by `perlmutter-gpu` and `perlmutter-gpu-simple`, respectively. The Perlmutter runs and the Kestrel Python GPU test exercised sub-node application steps inside full CPU/GPU batch grants, not fractional batch grants. The Perlmutter passes do not live-validate the new CPU profiles or establish universal resource enforcement and scaling. Verify the target site and grant shape before relying on these results. See the [resource-manager reference](../parslbox/resource_manager/README.md).
 
 ## Add a system
 
