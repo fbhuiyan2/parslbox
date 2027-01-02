@@ -1,6 +1,6 @@
 # ParslBox resource manager
 
-The resource manager assigns nodes, CPU cores, and GPUs for paths that use explicit ParslBox assignments, then builds MPI launch prefixes. Slurm profiles whose resolved MPI backend is `srun` use the common application path below. OpenMPI, MPICH, PBS, and workstation behavior is unchanged.
+The resource manager assigns and tracks nodes, CPU cores, GPUs, and RAM. MPI command builders translate each assignment into launch prefixes, and apps launch their commands. Slurm profiles retain the common application path below for prefix-consuming apps whose resolved MPI backend is `srun`. PBS and workstation behavior is unchanged.
 
 ## Core modules
 
@@ -9,7 +9,7 @@ The resource manager assigns nodes, CPU cores, and GPUs for paths that use expli
 - `rank_distribution.py` defines how GPUs and cores are divided among ranks. Scheduler placement and `pbx info` previews use the same code.
 - `cpu_affinity.py` optionally prefers cores in a GPU's affinity group. Affinity strings use colon-separated groups of comma-separated ranges, such as `"0-15,128-143:16-31,144-159"`.
 - `mpi_config.py` loads system and app MPI settings. `mpi_command_builder.py` defines `MPICommandBuilder`, which builds only OpenMPI and MPICH commands.
-- The native `srun` modules are `slurm_steps.py` and `slurm_admission.py`.
+- The native `srun` module is `slurm_steps.py`.
 
 ## Job types and rank distribution
 
@@ -53,29 +53,41 @@ For non-srun single-node GPU assignments, `ResourceAssignment.get_env_vars()` ex
 
 ### Common Slurm `srun` application path
 
-Every Slurm profile uses this application path when its resolved MPI backend is `srun`. The resolved `mpi.backend: srun` always selects the same native exact application engine, with no YAML selector or mode stanza. Supported native application options keep their existing meaning.
+Every Slurm profile retains this application path for a prefix-consuming app whose resolved MPI backend is `srun`. The resolved `mpi.backend: srun` always selects the same native exact application engine for that app, with no YAML selector or mode stanza. Supported native application options keep their existing meaning.
 
-The path reads actual per-host CPU, GPU, and RAM batch grants, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. If the final batch script has no memory directive, Slurm chooses site or partition defaults. An explicit batch `--mem` is unnecessary when that default is usable and reported. Application and hook steps use `--exact` without `--overlap`. Hooks remain separate one-CPU, no-GPU steps. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding. ParslBox does not assign Linux GPU device IDs for these steps.
+Slurm must report enough memory for admission. If the final batch script has no memory directive, Slurm chooses site or partition defaults. An explicit batch `--mem` is unnecessary when that default is usable and reported. Native application and hook steps use `--exact` without `--overlap`. Hooks remain separate one-CPU, no-GPU steps. For these native steps, Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding. ParslBox does not assign Linux GPU device IDs for these steps.
 
-Batch `--mem` is per node, not an app-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. `<app>.<system>.slurm_step_memory_mib` optionally overrides that request in MiB per node. PBX has no built-in universal 32 or 64 GiB batch-memory default. The getting-started guides request 32 GiB explicitly as an example.
+Batch `--mem` is per node, not an app-step limit. For every Slurm job, the shared allocator tracks a fractional memory budget by applying the larger of the reserved CPU and GPU fractions to usable per-host RAM. `<app>.<system>.slurm_step_memory_mib` optionally replaces that budget with a positive integer in MiB per node. Only the exact `srun` renderer passes the budget to Slurm as a step `--mem` request. For self-launching apps and apps using OpenMPI or MPICH prefixes, the tracked budget is not a hard launcher limit. PBX has no built-in universal 32 or 64 GiB batch-memory default. The getting-started guides request 32 GiB explicitly as an example.
 
 Native `srun` app requests require uniform GPU/rank ratios, so either the GPU count or the rank count must divide the other. CPU oversubscription is not permitted.
 
-SimpleLauncher placement is batch-local. `kestrel-cpu`, `perlmutter-cpu`, and `perlmutter-gpu` use distributed `SrunLauncher` workers, with one manager per allocated node. `kestrel-cpu-simple`, `perlmutter-cpu-simple`, and `perlmutter-gpu-simple` opt into batch-local `SimpleLauncher` placement. Other profiles, including `kestrel-gpu`, are unchanged.
+SimpleLauncher placement is batch-local. `kestrel-cpu`, `perlmutter-cpu`, and `perlmutter-gpu` use distributed `SrunLauncher` workers across their allocated nodes. `kestrel-cpu-simple`, `perlmutter-cpu-simple`, and `perlmutter-gpu-simple` opt into batch-local `SimpleLauncher` placement. Other profiles, including `kestrel-gpu`, are unchanged.
 
-For distributed workers, the outer worker `srun` step is GPU-free and uses `--overlap`. Application and hook steps use `--exact` without `--overlap`. Disjoint exact application and hook steps can run concurrently without sharing resources.
+For distributed workers, the outer worker `srun` step is GPU-free and uses `--overlap`. Native application and hook steps use `--exact` without `--overlap`. Disjoint exact application and hook steps can run concurrently without sharing resources.
 
 `perlmutter-gpu-srun` is retired. Migrate its system and app YAML keys to `perlmutter-gpu` without overwriting existing entries. To retain the former batch-local `perlmutter-gpu` configuration, move its system and app keys to `perlmutter-gpu-simple` instead.
 
-ORCA launches its own MPI and must be separate from native `srun` apps. It can share a batch with non-native apps. Mixed launcher batches involving native `srun` should be separated. OpenMPI, MPICH, PBS, and workstation behavior is unchanged.
+### Mixed launchers in one Slurm allocation
 
-Two earlier two-node mixed smoke tests passed on Perlmutter GPU with distributed workers (formerly `perlmutter-gpu-srun`) and batch-local workers (formerly `perlmutter-gpu`). The passes correspond to the layouts now selected by `perlmutter-gpu` and `perlmutter-gpu-simple`, respectively. The new CPU profiles have not been live-tested, and the Perlmutter passes do not establish universal resource enforcement or scaling behavior.
+`pbx run` creates one `ResourceManager` per Slurm allocation and initializes it from `slurm_grant`. The manager reads actual per-host CPU, GPU, and RAM grants, not installed hardware or `DRAM_PER_NODE`. Every job in the allocation shares its existing reservation and packing rules, regardless of application launcher. Profile-specific Parsl worker placement remains independent of per-job launch selection.
+
+`create_parsl_future` selects each job's application launch path:
+
+- A prefix-consuming app with resolved `mpi.backend: srun` receives an exact `srun` step.
+- A prefix-consuming OpenMPI or MPICH app receives an `mpirun` or `mpiexec` prefix.
+- An app class with `SELF_LAUNCHES_MPI = True` receives no ParslBox MPI prefix and launches its own ranks.
+
+`AppBase.SELF_LAUNCHES_MPI` is optional for built-in and custom apps and defaults to `False`. ORCA sets `SELF_LAUNCHES_MPI = True` for its internal OpenMPI launch. A self-launching app still receives its assignment and must launch within it. Existing prefix consumers require no changes. No new YAML keys or required API changes are introduced for mixed launcher batches.
+
+CPU, GPU, and RAM reservations coordinate packing across these launch paths. They do not by themselves establish launcher enforcement or isolation. Native `srun` steps carry explicit Slurm step requests. Enforcement for MPI-prefix and self-launching apps remains launcher- and site-specific. OpenMPI and MPICH retain their prefix launch paths. PBS and workstation behavior remain unchanged.
+
+Two earlier two-node mixed smoke tests passed on Perlmutter GPU with distributed workers (formerly `perlmutter-gpu-srun`) and batch-local workers (formerly `perlmutter-gpu`). The passes correspond to the layouts now selected by `perlmutter-gpu` and `perlmutter-gpu-simple`, respectively. The Perlmutter passes do not live-validate the new CPU profiles or establish universal resource enforcement, isolation, or scaling behavior. The new mixed-launcher path has not been validated on HPC systems.
 
 ### Memory accounting limitation
 
-The 1024 MiB (1 GiB) `_RUNNER_MEMORY_MIB` value is PBX admission headroom on the batch host only, not a Slurm request or per-manager allocation. Memory used by remote managers and workers has no separate PBX allowance and can contribute to a node out-of-memory (OOM) event if actual combined usage approaches the enforced job limit. No OOM failure was observed in the reported tests.
+The 1024 MiB (1 GiB) `_RUNNER_MEMORY_MIB` value is PBX admission headroom on the batch host only, not a Slurm request or per-manager allocation. Memory used by distributed Parsl workers has no separate PBX allowance and can contribute to a node out-of-memory (OOM) event if actual combined usage approaches the enforced job limit. No OOM failure was observed in the reported tests.
 
-For OOM troubleshooting, check Slurm accounting and job logs for OOM evidence. Raise the batch per-node `--mem` request if eligible allocatable RAM remains. If the allocation is already at its limit, choose a higher-memory node or profile, or a partition with more memory. If an app sets `slurm_step_memory_mib` and OOM occurs at the step limit, review that cap too.
+For OOM troubleshooting, check Slurm accounting and job logs for OOM evidence. Raise the batch per-node `--mem` request if eligible allocatable RAM remains. If the allocation is already at its limit, choose a higher-memory node or profile, or a partition with more memory. If an app sets `slurm_step_memory_mib` and an exact `srun` step reaches its memory limit, review that cap too.
 
 ## Overrides
 

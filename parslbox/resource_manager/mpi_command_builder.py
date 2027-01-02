@@ -59,7 +59,8 @@ class MPICommandBuilder:
         self,
         assignment: 'ResourceAssignment',
         job_spec: 'JobResourceSpec',
-        job_path: Optional[str] = None
+        job_path: Optional[str] = None,
+        *, require_hostlist: bool = False,
     ) -> str:
         """
         Build the MPI command.
@@ -84,6 +85,8 @@ class MPICommandBuilder:
         mpi_cmd = self.config.get_mpi_command()
         mpi_args = self._build_mpi_args(total_ranks, ranks_per_node)
         mpi_extra = self._build_mpi_extra(assignment, job_spec, job_path, context)
+        if require_hostlist and not self.config.use_hostlist:
+            mpi_extra[0:0] = ["-H" if self.config.backend == MPIBackend.OPENMPI else "-hosts", hostlist]
 
         # Apply disable/add to ALL flags so users can override core args too
         all_flags = mpi_args + mpi_extra
@@ -465,7 +468,8 @@ def build_mpi_command(
     system_config: 'SystemConfig',
     assignment: 'ResourceAssignment',
     job_spec: 'JobResourceSpec',
-    job_path: Optional[str] = None
+    job_path: Optional[str] = None,
+    *, require_hostlist: bool = False,
 ) -> Dict[str, str]:
     """
     Convenience function to build MPI command.
@@ -481,7 +485,9 @@ def build_mpi_command(
         Dictionary with MPI command prefix
     """
     builder = MPICommandBuilder(mpi_config, system_config)
-    prefix = builder.build_command(assignment, job_spec, job_path)
+    prefix = builder.build_command(assignment, job_spec, job_path, require_hostlist=True) if require_hostlist else (
+        builder.build_command(assignment, job_spec, job_path)
+    )
 
     return {
         "PBX_MPI_PREFIX": prefix,

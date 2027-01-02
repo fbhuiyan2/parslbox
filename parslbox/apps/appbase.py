@@ -24,6 +24,9 @@ class AppBase(ABC):
     INPUT_REQUIRED: bool
     DFLT_INPUT: str | None
 
+    # True for apps that consume the assignment and launch their own ranks.
+    SELF_LAUNCHES_MPI: bool = False
+
     # When True, preprocess() and postprocess() are dispatched on the assigned
     # compute node via a subprocess wrapped with the resource launcher, instead
     # of running in-process in the pbx run orchestrator on the head node.

@@ -72,7 +72,7 @@ Custom Slurm templates and profile defaults from `get_default_sched_opts()` can 
 
 The batch script runs `pbx_python_env_setup` before `pbx run`. ParslBox then runs the Python app's `environment_setup` before the test script. The resolved `mpi.backend: srun` selects the common application path for this Slurm profile without a YAML selector or stanza. Existing native configurations with `mpi.backend: srun` and supported options work unchanged.
 
-ORCA launches its own MPI and must be separate from native `srun` apps. It can share a batch with non-native apps. Mixed launcher batches involving native `srun` should be separated. OpenMPI, MPICH, PBS, and workstation behavior is unchanged.
+Mixed launchers can share one Slurm batch and its allocation-wide resource reservations, while worker placement remains profile-specific. See [applications](apps.md) and the [resource-manager reference](../parslbox/resource_manager/README.md#mixed-launchers-in-one-slurm-allocation) for launch details. The new mixed-launcher path has not been validated on HPC systems.
 
 ```bash
 test -f "$WORK/.venv/bin/activate" && echo "Activation file exists"
@@ -109,7 +109,7 @@ pbx sbatch --config kestrel-gpu --job-name pbx-first --queue "$KESTREL_PARTITION
 
 The tested grant shape is 128 CPUs, 4 GPUs, and 32 GiB host RAM. Separately, the guide walks through a 15-minute example using that grant shape. The registered app requests one GPU and one rank. The values are example requests, not universal partition limits. `--queue` becomes `#SBATCH --partition`, and `--select` is the Slurm node count. Record the printed Slurm batch ID separately from the ParslBox job ID. PBX has no built-in universal 32 or 64 GiB default. The 32 GiB memory request is explicit. If the final batch script has no memory directive, Slurm chooses the site or partition default.
 
-The `srun` path reads the actual per-host CPU, GPU, and RAM grants from this batch allocation, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Application and hook steps use `--exact` without `--overlap`. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
+The shared manager uses the actual per-host CPU, GPU, and RAM grants from this batch allocation, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Native application and hook steps use `--exact` without `--overlap`. For these steps, Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
 
 Batch `--mem` is per node, not an app-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. Set `<app>.<system>.slurm_step_memory_mib` to override that request in MiB per node.
 
@@ -131,9 +131,9 @@ cat "$WORK/first-job/pbx_job_${PBX_JOB_ID}.err"
 
 The script prints its host, `CUDA_VISIBLE_DEVICES`, and CPU affinity before calling `report_status("done")`. It reports device visibility rather than universally unique identifiers (UUIDs) for the GPUs and runs no GPU kernel or numerical check. A missing report marks the Python job `Failed`.
 
-The walkthrough is limited to the one-GPU, one-rank affinity check with the stated batch grant. It does not claim or validate full-node, fractional, concurrent, or mixed HPC launching.
+The walkthrough is limited to the one-GPU, one-rank affinity check with the stated batch grant. It does not claim or validate full-node, fractional, concurrent, or mixed-launcher HPC launching.
 
-The Kestrel CPU cutover and profiles without separate live results have not yet been tested live.
+The Kestrel CPU cutover has not been validated across apps and launcher combinations. Profiles without separate live results remain unverified by this walkthrough.
 
 If the test stalls, read `$RUN_DIR/pbx_scheduler.out` and the app output files. Cancel an active allocation with `pbx scancel "$BATCH_ID"`. In later shells, restore `WORK`, reload Python, activate `.venv`, and re-export both `PBX_*` paths.
 

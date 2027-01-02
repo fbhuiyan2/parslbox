@@ -22,6 +22,7 @@ class OrcaApp(AppBase):
     are stripped of their domain suffix.
     """
 
+    SELF_LAUNCHES_MPI = True
     INPUT_REQUIRED = True
     DFLT_INPUT = "input.inp"
 

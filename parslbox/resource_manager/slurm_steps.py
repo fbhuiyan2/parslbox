@@ -1,11 +1,10 @@
-"""Native Slurm step planning. The ledger never assigns Linux CPU or GPU IDs."""
+"""Read Slurm grants and render exact steps from resource assignments."""
 
 import os
 import re
 import shlex
 import subprocess
 from dataclasses import dataclass
-from fractions import Fraction
 from pathlib import Path
 
 
@@ -54,7 +53,7 @@ def slurm_worker_provider(system, nodes):
                          launcher=launcher, worker_init=worker_init)
 
 
-def managed_worker_config(system, grant, njobs, run_dir, retries):
+def slurm_worker_config(system, grant, njobs, run_dir, retries):
     from parsl.config import Config
     from parsl.executors import HighThroughputExecutor
 
@@ -70,23 +69,12 @@ def managed_worker_config(system, grant, njobs, run_dir, retries):
     )], run_dir=str(run_dir), retries=retries)
 
 
-def uses_slurm_steps(system, mpi_configs):
-    """Use exact Slurm steps for every native srun app batch."""
-    native = {app for app, mpi in mpi_configs.items() if native_slurm_app(app, mpi)}
-    if not native:
-        return False
-    if system.SCHEDULER != 'SLURM':
-        raise ValueError('The srun backend requires a Slurm allocation')
-    other = set(mpi_configs) - native
-    if other:
-        names = ', '.join(sorted(other))
-        raise ValueError(f'Slurm batches cannot mix native srun with other launchers or ORCA ({names}). '
-                         'Submit or preview the apps separately using the app filter.')
-    return True
+def slurm_step_name(batch_id, job_id):
+    return f'pbx-{batch_id}-{job_id}'
 
 
-def native_slurm_app(app, mpi):
-    return app != 'orca' and mpi.backend.value == 'srun'
+def live_step_names(batch_id):
+    return set(query_slurm('squeue', '--steps', f'--jobs={batch_id}', '--noheader', '--format=%j').split())
 
 
 @dataclass(frozen=True)
@@ -215,7 +203,6 @@ class StepShape:
     ranks: int
     cpus_per_rank: int
     gpus_per_node: int
-    full_node: bool
 
     @property
     def cpus(self):
@@ -226,29 +213,17 @@ class StepShape:
         return max(1, self.gpus_per_node // self.ranks) if self.gpus_per_node else 0
 
     @classmethod
-    def from_job(cls, spec, system):
-        capacity = system.CORES_PER_NODE - len(getattr(system, 'EXCLUDE_CORES', None) or [])
-        gpu_capacity = system.GPUS_PER_NODE
-        gpu, remainder = divmod(spec.ngpus, spec.num_nodes)
-        if remainder or gpu > gpu_capacity or (gpu and spec.num_nodes > 1 and gpu != gpu_capacity):
-            raise ValueError('Managed Slurm requires whole-node GPU counts for multi-node jobs')
-        if gpu and spec.ranks_per_node % gpu and gpu % spec.ranks_per_node:
-            raise ValueError('Managed Slurm requires a uniform rank/GPU ratio on each node')
-        budget = gpu * max(1, capacity // gpu_capacity) if gpu else int(capacity * spec.node_occupancy)
-        if budget < spec.ranks_per_node:
-            raise ValueError(f'{spec.ranks_per_node} ranks exceed the job CPU budget ({budget}); '
-                             'managed Slurm does not oversubscribe CPUs')
-        full = spec.num_nodes > 1 or (gpu == gpu_capacity if gpu else spec.node_occupancy == 1)
-        return cls(spec.num_nodes, spec.ranks_per_node, budget // spec.ranks_per_node, gpu, full)
-
-    def memory(self, grant, override=None):
-        if override is not None:
-            return override
-        share = Fraction(self.cpus, grant.cpus)
-        if self.gpus_per_node:
-            share = max(share, Fraction(self.gpus_per_node, grant.gpus))
-        # Round down so two complementary fractional requests do not exceed RAM.
-        return max(1, int(share * grant.usable_mib))
+    def from_assignment(cls, assignment, ranks):
+        cpus = min(assignment.cpu_count(i) for i in range(len(assignment.hostnames)))
+        gpu_counts = {assignment.gpu_count(i) for i in range(len(assignment.hostnames))}
+        if len(gpu_counts) != 1:
+            raise ValueError('Exact srun requires equal GPU counts on all assigned nodes')
+        gpus = gpu_counts.pop()
+        if ranks < 1 or ranks > cpus:
+            raise ValueError(f'{ranks} ranks exceed the assigned CPU budget ({cpus}) or are invalid')
+        if gpus and ranks % gpus and gpus % ranks:
+            raise ValueError('Exact srun requires a uniform rank/GPU ratio on each node')
+        return cls(len(assignment.hostnames), ranks, cpus // ranks, gpus)
 
 
 @dataclass(frozen=True)
@@ -259,23 +234,19 @@ class StepPlan:
     name: str
     gpu_type: str = ''
 
-    def get_env_vars(self, **kwargs):
-        return {}  # Visibility is set by Slurm and the native step.
-
-    def get_total_gpus(self):
-        return self.shape.nodes * self.shape.gpus_per_node
-
-    def get_summary(self):
-        return (f'{", ".join(self.hosts)}: {self.shape.cpus} CPUs, '
-                f'{self.shape.gpus_per_node} GPUs, {self.memory_mib} MiB per host')
+    @classmethod
+    def from_assignment(cls, assignment, ranks, grant=None):
+        return cls(StepShape.from_assignment(assignment, ranks), tuple(assignment.hostnames),
+                   assignment.memory_mib, slurm_step_name(grant.job_id, assignment.job_id) if grant else 'pbx-preview',
+                   grant.gpu_type if grant else '')
 
     def command(self, mpi, job_options='', *, hook=False, from_worker_step=False):
         """Render the same request for previews and runtime (without guessing live RAM)."""
         if mpi.backend.value != 'srun' or mpi.use_gpu_wrapper or mpi.disable:
-            raise ValueError('Managed Slurm requires native srun, without MPI wrappers or disable rules')
+            raise ValueError('Exact Slurm steps require native srun, without MPI wrappers or disable rules')
         command = mpi.get_mpi_command()
         if not re.fullmatch(r'[/A-Za-z0-9_.-]+', command) or Path(command).name != 'srun':
-            raise ValueError('Managed Slurm requires a single srun executable')
+            raise ValueError('Exact Slurm steps require a single srun executable')
         options = _site_options(shlex.split(' '.join([*mpi.add, job_options or ''])))
         unset = (*_STEP_DEFAULTS, *_GPU_ENV, *(_OUTER_STEP_STATE if from_worker_step else ()))
         args = ['env', *(item for key in unset for item in ('-u', key)),
@@ -309,6 +280,6 @@ def _site_options(options):
         if flag == '--mpi' and options:
             flag = '--mpi=' + options.pop(0)
         if not re.fullmatch(r'--mpi=' + _NAME, flag) or result:
-            raise ValueError(f'Managed Slurm accepts only one --mpi option; unsupported: {flag}')
+            raise ValueError(f'Exact Slurm steps accept only one --mpi option; unsupported: {flag}')
         result.append(flag)
     return result

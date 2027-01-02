@@ -17,7 +17,7 @@ ParslBox ships eight built-in apps and loads custom apps from `config.yaml`.
 
 ## App-specific behavior
 
-**ORCA** manages parallelism through its bundled OpenMPI. pbx does not wrap it in `mpirun`. It writes a `.nodes` file and passes `--host` to ORCA. Set `%pal nprocs N end` in the input and put ORCA's directory first on `PATH` so its bundled MPI is selected. Most `mpi:` settings do not affect this launch path. `use_short_hostnames` controls the hostnames written to the nodes file and host argument.
+**ORCA** manages parallelism through its bundled OpenMPI and sets `SELF_LAUNCHES_MPI = True` on `OrcaApp`. pbx does not wrap it in `mpirun` or another ParslBox MPI prefix. It writes a `.nodes` file and passes `--host` to ORCA. Set `%pal nprocs N end` in the input and put ORCA's directory first on `PATH` so its bundled MPI is selected. Most `mpi:` settings do not affect this launch path. `use_short_hostnames` controls the hostnames written to the nodes file and host argument.
 
 **Python and Julia** launch through `mpiexec` or `srun` with one rank per node by default. The scripts remain constrained to their assigned nodes whether or not they use `mpi4py` or `MPI.jl`. Both apps export `PBX_MPI_PREFIX` for scripts that launch nested MPI subprocesses.
 
@@ -128,6 +128,9 @@ Optional overrides include:
 | `restart(job_dict)` | Handle a `Restart` job. See the contract below. |
 | `min_remaining_walltime(job_dict) -> int` | Set a remaining-walltime floor for dispatch in seconds. Default `0` disables the gate. |
 | `RUN_HOOKS_ON_COMPUTE: bool` | Run `preprocess` and `postprocess` on the assigned compute node instead of in the head-node orchestrator. Default `False`. Does not change `restart()`. |
+| `SELF_LAUNCHES_MPI: bool` | Optional for built-in or custom apps that launch their own ranks and need no ParslBox MPI prefix. Default `False` leaves existing prefix consumers unchanged. |
+
+A self-launching app still receives its resource assignment and must launch within it. The capability adds no YAML key and requires no submission API change.
 
 A `restart()` result may patch only `in_file`, `env_file`, and `tag`. Other non-resource keys are logged and dropped. Resource fields (`ngpus`, `num_nodes`, `node_occupancy`, `ranks_per_node`, `mpi_opts`) are forbidden because resources are assigned before the hook runs and mark the job `Failed`. Returning `None` or `{}` re-runs unchanged. The base implementation raises `NotImplementedError`, which also marks the job `Failed`. `preprocess()` runs after either a successful patched or unmodified restart.
 

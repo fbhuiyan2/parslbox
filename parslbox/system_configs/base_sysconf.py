@@ -186,7 +186,7 @@ class SystemConfig(ABC):
         """
         pass
     
-    def create_resource_manager(self, job_tracker=None) -> 'ResourceManager':
+    def create_resource_manager(self, job_tracker=None, *, slurm_grant=None) -> 'ResourceManager':
         """
         Create and initialize a resource manager for this system.
         
@@ -197,7 +197,7 @@ class SystemConfig(ABC):
             ResourceManager: Initialized resource manager
         """
         from parslbox.resource_manager import ResourceManager
-        return ResourceManager(self, job_tracker)
+        return ResourceManager(self, job_tracker, slurm_grant=slurm_grant)
     
     def get_default_sched_opts(self) -> Optional[str]:
         """

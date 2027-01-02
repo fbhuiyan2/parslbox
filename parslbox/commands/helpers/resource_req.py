@@ -344,21 +344,25 @@ def build_command_lines(jobs: List[dict], system_name: str,
     effective_cores = sys_config.CORES_PER_NODE - len(excluded)
 
     full_config = load_full_config(config_path)
-    from parslbox.resource_manager.slurm_steps import StepPlan, StepShape, uses_slurm_steps
+    from parslbox.apps.app_registry import get_app_class
+    from parslbox.resource_manager.slurm_steps import HostGrant, SlurmGrant, StepPlan
+    from parslbox.resource_manager.resource_manager import ResourceManager
 
     mpi_configs: Dict[str, Any] = {}
     mpi_errors = {}
+    self_launching = set()
     for app in dict.fromkeys(job['app'] for job in jobs):
+        # Preserve previews for app names not installed in this environment.
+        try:
+            if getattr(get_app_class(app, config_path), 'SELF_LAUNCHES_MPI', False):
+                self_launching.add(app)
+        except ValueError:
+            pass
         try:
             mpi_configs[app] = load_mpi_config(system_name=system_name, app_name=app,
                                               system_config_class=sys_config, yaml_config=full_config)
         except Exception as exc:
             mpi_errors[app] = f"Error loading MPI config for app '{app}': {exc}"
-    try:
-        managed = uses_slurm_steps(sys_config, mpi_configs)
-        selection_error = None
-    except ValueError as exc:
-        managed, selection_error = False, str(exc)
     rows = []
 
     tmp_dir = tempfile.mkdtemp(prefix="pbx_cmdline_preview_")
@@ -381,25 +385,34 @@ def build_command_lines(jobs: List[dict], system_name: str,
                 res_str = f"{job_spec.num_nodes}N/CPU"
 
             try:
-                if selection_error:
-                    raise ValueError(selection_error)
-                if managed:
-                    shape = StepShape.from_job(job_spec, sys_config)
+                slurm = sys_config.SCHEDULER == 'SLURM'
+                if slurm:
                     app = full_config.get(app_name, {}).get(system_name, {})
-                    mem = app.get('slurm_step_memory_mib')
+                    mem = (app or {}).get('slurm_step_memory_mib')
                     if mem is not None and (type(mem) is not int or mem < 1):
                         raise ValueError('slurm_step_memory_mib must be a positive integer')
-                    plan = StepPlan(shape, tuple(f'host-{i}' for i in range(shape.nodes)), mem, 'pbx-preview')
+                    # Preview against an idle profile grant, not the live allocation.
+                    hosts = tuple(HostGrant(f'host-{i}', effective_cores, gpus_per_node, mem or 1)
+                                  for i in range(job_spec.num_nodes))
+                    manager = ResourceManager(sys_config, None, slurm_grant=SlurmGrant('0', hosts))
+                    assignment = manager.assign_resources(job, mem)
+                    assignment.memory_mib = mem  # Unknown until grant unless overridden.
+                if app_name in self_launching:
+                    command = '(App launches its own MPI; no external launcher)'
+                elif mpi_cfg.backend.value == 'srun':
+                    if not slurm:
+                        raise ValueError('The srun backend requires a Slurm allocation')
+                    plan = StepPlan.from_assignment(assignment, job_spec.ranks_per_node)
                     command = plan.command(
                         mpi_cfg, job.get('mpi_opts'),
                         from_worker_step=getattr(sys_config, 'SLURM_DISTRIBUTED_WORKERS', False),
                     )
-                elif app_name == 'orca':
-                    command = '(ORCA launches its own MPI; no external launcher)'
                 else:
-                    assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
+                    if not slurm:
+                        assignment = _synthetic_assignment(job_spec, gpus_per_node, effective_cores)
                     builder = MPICommandBuilder(mpi_cfg, sys_config)
-                    command = builder.build_command(assignment, job_spec, job_path=tmp_dir)
+                    command = builder.build_command(assignment, job_spec, job_path=tmp_dir,
+                                                    require_hostlist=slurm)
                 error = None
             except Exception as e:
                 command, error = None, str(e)

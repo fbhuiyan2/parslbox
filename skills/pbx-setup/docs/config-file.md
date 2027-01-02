@@ -129,7 +129,9 @@ The example requests 64 GiB per node. It is not a built-in PBX default. For a pe
 
 A custom Slurm template and code-shipped profile defaults from `get_default_sched_opts()` can also supply directives. Generated configs may include those defaults. PBX uses the profile fallback when YAML `sched_opts` is empty or absent. For the same directive, precedence is `CLI/API > selected system YAML sched_opts or profile fallback > template`. If the final batch script has no memory directive, Slurm chooses the site or partition default. PBX has no built-in universal 32 or 64 GiB default.
 
-For native `srun` only, runtime reads the actual per-host CPU, GPU, and memory grant. It does not guess memory from `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Batch `--mem` is per node, not an application-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. Set `<app>.<system>.slurm_step_memory_mib` to override that request in MiB per node.
+For every Slurm batch, `ResourceManager` reads actual per-host CPU, GPU, and memory grants, regardless of launch backend. It does not guess memory from `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Batch `--mem` is per node, not an application-step limit.
+
+For every Slurm job, the shared allocator tracks a fractional memory budget by applying the larger of the reserved CPU and GPU fractions to usable per-host RAM. `<app>.<system>.slurm_step_memory_mib` optionally replaces that budget with a positive integer in MiB per node. Only the exact `srun` renderer passes the budget to Slurm as a step `--mem` request. For self-launching apps and apps using OpenMPI or MPICH prefixes, the tracked budget is not a hard launcher limit.
 
 ## Other keys
 
@@ -139,7 +141,7 @@ For native `srun` only, runtime reads the actual per-host CPU, GPU, and memory g
 | `<system>.sched_opts` | System | Additional scheduler directives. `--sched-opts` overrides them per run. |
 | `<system>.mpi` | System | MPI defaults, including `backend`, `cpu_bind_method`, `use_gpu_wrapper`, `disable`, `add`, and `env_setup`. |
 | `<app>.<system>.mpi` | App and system | Overrides the system MPI mapping. App values take precedence. |
-| `<app>.<system>.slurm_step_memory_mib` | App and system | Optional positive integer setting the native `srun` step memory request in MiB per node. |
+| `<app>.<system>.slurm_step_memory_mib` | App and system | Optional positive integer memory budget in MiB per node, tracked by the shared Slurm allocator. The exact `srun` renderer also uses it as the step `--mem` request. |
 | `custom_apps` | Global | Register custom app classes. See [apps.md](apps.md#custom-apps). |
 
 When upgrading the Slurm branch, keep the resolved `mpi.backend: srun`. Remove the obsolete development-only `<system>.slurm_steps` stanza, which is ignored. Regenerate batch scripts containing the old `--slurm-step-settings` flag. For native `srun`, remove effective `use_gpu_wrapper: true` settings, nonempty `disable` lists, and custom MPI `add` flags except for a single optional `--mpi=<site plugin>`. `cpu_bind_method` and `use_hostlist` do not control native steps, which use Slurm thread binding and ParslBox-selected hostnames. Batch `sched_opts` remain independent. See [profile and key migration](https://github.com/fbhuiyan2/parslbox/blob/develop/docs/hpc-systems.md) for moving retired `perlmutter-gpu-srun` keys to `perlmutter-gpu` and using `-simple` profiles to preserve batch-local workers.

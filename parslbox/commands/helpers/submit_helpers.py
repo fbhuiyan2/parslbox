@@ -479,18 +479,6 @@ def submit_job_here(
     pbx_python_env_setup = system_config.get('pbx_python_env_setup', '')
     env_setup_summary = summarize_python_env_setup(pbx_python_env_setup, config_name)
 
-    if scheduler_type == 'slurm' and matched_apps:
-        from parslbox.resource_manager.mpi_config import load_mpi_config
-        from parslbox.resource_manager.slurm_steps import uses_slurm_steps
-        from parslbox.system_configs.loader import get_system_config
-
-        try:
-            system = get_system_config(config_name)
-            resolved = {app: load_mpi_config(config_name, app, system, config) for app in matched_apps}
-            uses_slurm_steps(system, resolved)
-        except ValueError as exc:
-            raise ValidationError(str(exc)) from exc
-
     # Determine run directory
     if run_dir is None:
         run_dir = get_default_run_dir()

@@ -69,11 +69,13 @@ The YAML example retains the generated `constraint=gpu` and `gpus-per-node=4` di
 
 Custom Slurm templates and profile defaults from `get_default_sched_opts()` can also supply directives. Generated configs may include profile defaults, and empty or absent YAML `sched_opts` uses the selected profile fallback. For the same directive, precedence is `CLI/API > selected system YAML sched_opts or profile fallback > template`.
 
-The batch script runs `pbx_python_env_setup` before `pbx run`. ParslBox then runs the Python app's `environment_setup` before the test script. The resolved `mpi.backend: srun` always selects the same native exact application engine, with no YAML selector or mode stanza. Supported native application options keep their existing meaning.
+The batch script runs `pbx_python_env_setup` before `pbx run`. ParslBox then runs the Python app's `environment_setup` before the test script. For a prefix-consuming app, the resolved `mpi.backend: srun` always selects the same native exact application engine, with no YAML selector or mode stanza. Supported native application options keep their existing meaning.
 
-`perlmutter-gpu` now uses distributed `SrunLauncher` workers, with one manager per allocated node. To use batch-local `SimpleLauncher` workers instead, select `perlmutter-gpu-simple` consistently in the wizard, YAML, and commands. The outer distributed worker step is GPU-free and uses `--overlap`. Application and hook steps use `--exact` without `--overlap`.
+`perlmutter-gpu` now uses distributed `SrunLauncher` workers across the allocated nodes. To use batch-local `SimpleLauncher` workers instead, select `perlmutter-gpu-simple` consistently in the wizard, YAML, and commands. The outer distributed worker step is GPU-free and uses `--overlap`. Native application and hook steps use `--exact` without `--overlap`.
 
-`perlmutter-gpu-srun` is retired. Migrate its system and app YAML keys to `perlmutter-gpu` without overwriting existing entries. Move former batch-local `perlmutter-gpu` keys to `perlmutter-gpu-simple` to retain that layout. Keep ORCA and other launcher types separate from native `srun` apps. OpenMPI, MPICH, PBS, and workstation behavior is unchanged.
+`perlmutter-gpu-srun` is retired. Migrate its system and app YAML keys to `perlmutter-gpu` without overwriting existing entries. Move former batch-local `perlmutter-gpu` keys to `perlmutter-gpu-simple` to retain that layout.
+
+Mixed launchers can share one Slurm batch and its allocation-wide resource reservations, while worker placement remains profile-specific. See [applications](apps.md) and the [resource-manager reference](../parslbox/resource_manager/README.md#mixed-launchers-in-one-slurm-allocation) for launch details. The new mixed-launcher path has not been validated on HPC systems.
 
 ```bash
 test -f "$WORK/.venv/bin/activate" && echo "Activation file exists"
@@ -94,7 +96,7 @@ pbx ls --tag first-test
 
 Record the ParslBox job ID. The app request is one node, one GPU, and one rank, while the Slurm grant below separately requests 128 CPUs, 4 GPUs, and 32G RAM. The app step requests one GPU from that grant. `--envfile pass` skips a per-job environment file but keeps the configured app setup.
 
-The `srun` path reads actual per-host CPU, GPU, and RAM grants, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Application and hook steps use `--exact` without `--overlap`. Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
+The shared manager uses actual per-host CPU, GPU, and RAM grants, not `DRAM_PER_NODE`. Slurm must report enough memory for admission. An explicit batch `--mem` is not required when the site default is usable and reported. Native application and hook steps use `--exact` without `--overlap`. For these steps, Slurm selects CPU and GPU IDs, and app CPU binding uses Slurm thread binding.
 
 Batch `--mem` is per node, not an app-step limit. Native app-step memory defaults to the larger of the step's CPU and GPU fractions of the usable per-host grant. Set `<app>.<system>.slurm_step_memory_mib` to override that request in MiB per node. For distributed-worker accounting limits and memory-heavy app budgeting, see [the resource-manager reference](../parslbox/resource_manager/README.md#memory-accounting-limitation).
 
@@ -135,7 +137,7 @@ cat "$WORK/first-job/pbx_job_${PBX_JOB_ID}.err"
 
 The script prints its host, `CUDA_VISIBLE_DEVICES`, and CPU affinity before calling `report_status("done")`. It reports device visibility rather than universally unique identifiers (UUIDs) for the GPUs and runs no GPU kernel or numerical check. A missing report marks the Python job `Failed`.
 
-Two earlier two-node mixed smoke tests passed on Perlmutter GPU with distributed workers (formerly `perlmutter-gpu-srun`) and batch-local workers (formerly `perlmutter-gpu`). The passes correspond to the layouts now selected by `perlmutter-gpu` and `perlmutter-gpu-simple`, respectively. The Perlmutter passes do not live-validate the new CPU profiles or establish universal resource enforcement and scaling behavior.
+Two earlier two-node mixed smoke tests passed on Perlmutter GPU with distributed workers (formerly `perlmutter-gpu-srun`) and batch-local workers (formerly `perlmutter-gpu`). The passes correspond to the layouts now selected by `perlmutter-gpu` and `perlmutter-gpu-simple`, respectively. The Perlmutter passes do not live-validate the new CPU profiles or establish universal resource enforcement, isolation, or scaling behavior. The new mixed-launcher path has not been validated on HPC systems.
 
 If the test stalls, read `$RUN_DIR/pbx_scheduler.out` and the app output files. Cancel an active allocation with `pbx scancel "$BATCH_ID"`. In later shells, restore `WORK`, reload Python, activate `.venv`, and re-export both `PBX_*` paths.
 

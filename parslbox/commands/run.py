@@ -248,22 +248,17 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         full_yaml_config = {}
         logger.warning("No config.yaml found, using default MPI settings")
 
-    managed = False
-    resolved = {}
+    grant = None
     if not local_run:
         from dataclasses import asdict
         import json
-        from parslbox.resource_manager.slurm_steps import read_grant, uses_slurm_steps
+        from parslbox.resource_manager.slurm_steps import read_grant
 
         try:
             system_config = get_system_config(config_name)
             if system_config.SCHEDULER == 'SLURM':
-                resolved = {app: load_mpi_config(config_name, app, system_config, full_yaml_config)
-                            for app in dict.fromkeys(job['app'] for job in filtered_jobs)}
-                managed = uses_slurm_steps(system_config, resolved)
-            if managed:
                 grant = read_grant()
-                logger.info('Managed Slurm allocation: %s', grant)
+                logger.info('Slurm allocation: %s', grant)
                 (run_dir / 'slurm_grant.json').write_text(json.dumps(asdict(grant), indent=2) + '\n')
         except (ValueError, OSError) as exc:
             logger.error('%s', exc)
@@ -278,11 +273,11 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
             local_run.provider = parsl_config.executors[0].provider
             local_run.checkpoint()
             local_run.dfk = parsl.load(parsl_config)
-        elif managed:
-            from parslbox.resource_manager.slurm_steps import managed_worker_config
+        elif grant is not None:
+            from parslbox.resource_manager.slurm_steps import slurm_worker_config
 
             scheduler = 'SLURM'
-            parsl_config = managed_worker_config(system_config, grant, njobs, run_dir, retries)
+            parsl_config = slurm_worker_config(system_config, grant, njobs, run_dir, retries)
             parsl.load(parsl_config)
         else:
             parsl_config, scheduler = load_config(
@@ -305,10 +300,8 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
     job_tracker = JobTracker(filtered_jobs, db_path)
 
     # Initialize Resource Manager with JobTracker
-    if managed:
-        from parslbox.resource_manager.slurm_admission import SlurmAdmission
-
-        resource_manager = SlurmAdmission(grant, system_config, job_tracker)
+    if grant is not None:
+        resource_manager = system_config.create_resource_manager(job_tracker, slurm_grant=grant)
     else:
         resource_manager = system_config.create_resource_manager(job_tracker)
     logger.info(f"Initialized resource manager for {config_name}")
@@ -373,7 +366,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
             app_config = load_app_config(app_name=app_name, system_name=config_name)
 
             # Load MPI config with hierarchy: system-level -> app-level
-            mpi_config = resolved.get(app_name) or load_mpi_config(
+            mpi_config = load_mpi_config(
                 system_name=config_name,
                 app_name=app_name,
                 system_config_class=system_config,
@@ -403,7 +396,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
             app_configs.pop(app_name, None)
             mpi_configs.pop(app_name, None)
             failed_jobs = [job for job in filtered_jobs if job['app'] == app_name]
-            if managed:
+            if grant is not None:
                 unloadable_jobs.extend(failed_jobs)
             else:
                 database.update_jobs(db_path, job_ids=[job['job_id'] for job in failed_jobs], status="Failed")
@@ -428,7 +421,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         shutdown_at=shutdown_at,
         full_yaml_config=full_yaml_config,
         local_run=local_run,
-        slurm_steps=managed,
+        slurm_grant=grant,
     )
     if unloadable_jobs:
         fail_unloadable_slurm_jobs(unloadable_jobs, sched_ctx)
@@ -564,7 +557,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         # Static-orphan reverting happens on the terminal path inside the helper.
         outcome = check_run_complete(sched_ctx, dynamic)
         if outcome == 'continue':
-            if managed and resource_manager.retiring and not fut_to_item:
+            if sched_ctx.retiring_steps and not fut_to_item:
                 time.sleep(1)
             continue
         if outcome == 'break':
@@ -582,7 +575,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
             local_run.checkpoint()
         # Step retirement can free capacity independently of a running future.
         # Do not wait for another application to finish before polling Slurm.
-        wait = 0.25 if local_run else 1 if managed and resource_manager.retiring else poll_interval
+        wait = 0.25 if local_run else 1 if sched_ctx.retiring_steps else poll_interval
         drain_completions(sched_ctx, wait)
 
     logger.info("All runnable jobs processed.")
@@ -593,7 +586,7 @@ def _run_engine(config_name, run_dir, walltime_seconds, apps=None, tags=None,
         logger.info(f"Final flush: Updated status for {final_updated_count} jobs before cleanup")
 
     # Log final node health summary
-    if managed:
+    if grant is not None:
         logger.info('Node health is managed by Slurm.')
     else:
         try:
